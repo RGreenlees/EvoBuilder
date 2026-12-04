@@ -1,0 +1,31 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "base", "hidden": true, "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}"
+    },
+    {
+      "name": "windows-debug", "displayName": "Windows Debug", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "EVO_TARGET_SYSTEM": "Windows" }
+    },
+    {
+      "name": "windows-release", "displayName": "Windows Release", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EVO_TARGET_SYSTEM": "Windows" }
+    },
+    {
+      "name": "linux-debug", "displayName": "Linux Debug", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "EVO_TARGET_SYSTEM": "Linux" }
+    },
+    {
+      "name": "linux-release", "displayName": "Linux Release", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EVO_TARGET_SYSTEM": "Linux" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-debug", "configurePreset": "windows-debug" },
+    { "name": "windows-release", "configurePreset": "windows-release" },
+    { "name": "linux-debug", "configurePreset": "linux-debug" },
+    { "name": "linux-release", "configurePreset": "linux-release" }
+  ]
+}

@@ -1,0 +1,54 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace evo {
+using Vec3 = std::array<float, 3>;
+
+struct Pixels {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> rgba;
+};
+
+struct Vertex {
+    Vec3 position;
+    std::array<float, 2> uv, lightUV;
+};
+
+struct Spawn {
+    Vec3 position;
+    float yaw = 0;
+};
+
+// An additive amount of -1 selects the opaque pass. Scroll rate is in texture repeats per second.
+using SurfaceBatch = std::tuple<int, int, int, float>;  // Texture, lightmap, additive amount, scroll rate.
+
+struct LiquidFace {
+    int texture, lightmap;
+    float opacity, rippleSpeed;
+    std::vector<Vertex> vertices;
+};
+
+struct Map {
+    std::vector<Pixels> textures;  // Index zero is the shared checkerboard.
+    std::vector<Pixels> lightmaps;
+    std::map<SurfaceBatch, std::vector<Vertex>> batches;
+    std::vector<LiquidFace> liquids;
+    std::vector<std::string> missingWads;
+    std::size_t missingTextures = 0, faces = 0;
+    std::optional<Spawn> spawn;
+    Vec3 mins{}, maxs{};
+};
+
+std::vector<std::filesystem::path> listMaps(const std::filesystem::path& executableDir);
+Map loadMap(const std::filesystem::path& file, const std::filesystem::path& wadRoot,
+            const std::filesystem::path& baseWadRoot = {});
+std::vector<Vec3> loadCollisionHull(const std::filesystem::path& file, int hull);
+}
