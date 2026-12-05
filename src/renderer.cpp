@@ -210,8 +210,9 @@ void Scene::upload(const Map& map) {
     }
 }
 
-void Scene::draw(bool baked, float brightness, const Camera3D& camera) {
+void Scene::draw(bool baked, float bakedBrightness, const Camera3D& camera) {
     int enabled = baked ? 1 : 0;
+    const float brightness = baked ? bakedBrightness : 0.5f;
     SetShaderValue(material.shader, lightingLocation, &enabled, SHADER_UNIFORM_INT);
     SetShaderValue(material.shader, brightnessLocation, &brightness, SHADER_UNIFORM_FLOAT);
     rlEnableBackfaceCulling();

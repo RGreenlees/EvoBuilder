@@ -13,7 +13,7 @@ public:
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
     void upload(const Map& map);
-    void draw(bool baked, float brightness, const Camera3D& camera);
+    void draw(bool baked, float bakedBrightness, const Camera3D& camera);
     void setHull(const std::vector<Vec3>& triangles);
     void drawHull();
 

@@ -4,13 +4,13 @@ EvoBuilder is a desktop viewer for GoldSrc BSP version 30 maps and WAD3 textures
 
 ## Open a map
 
-1. Open **Mod Directory → Browse…**. Navigate to the mod root, such as `Half-Life/ns`, or paste its path. Select **Use Folder**.
+1. On the **Profile Management** screen, select a saved profile and click **Use Profile**. To create one, click **New Profile**, enter a name, and use **Browse…** to choose the mod root, such as `Half-Life/ns`, in your system's folder picker. Click **Save & Use**.
 2. Choose a BSP from the **Map** dropdown. The viewer lists BSPs directly inside the selected mod's `maps` subdirectory and searches the mod folder and its subdirectories for WADs. If a named WAD is missing there, it also checks the sibling `valve` folder for shared Half-Life textures.
 3. Select **Baked** or **Full-bright** to change the lighting immediately.
-4. Drag **Brightness** to adjust the view. The default **50%** displays the original lighting. Move right to lift shadows on dark maps. The setting carries across maps and lighting modes for the session.
+4. In **Baked** mode, drag **Brightness** to lift shadows or darken the view. **50%** displays the original baked lighting and is the default for profiles without a saved value. EvoBuilder saves the setting to the active profile when you release the slider. **Full-bright** uses a fixed baseline.
 5. Choose **Hull 1**, **Hull 2**, or **Hull 3** under **Collision Hull**. A translucent grey grid marks the nearest visible collision boundaries so you can see where the selected hull limits movement. **None** shows the regular map view.
 
-The **Mod Directory** dropdown remembers recently selected folders for the current session. **Local files** lists BSPs beside the executable and looks for WADs under the working directory.
+Use **Edit** on the Profile Management screen to change a saved profile's name or directory. **Switch Profile** in the viewer's right panel returns to that screen. Profiles are stored in YAML files beside the executable, and the app directory must be writable to save them.
 
 The viewer reads embedded textures directly from the BSP. For external textures it takes WAD filenames from the worldspawn entity, ignoring original drive letters and directory names. Matching is case-insensitive on both platforms. Unresolved textures appear as a grey checkerboard. The sidebar lists unavailable WADs.
 
@@ -20,7 +20,7 @@ Hold the right mouse button in the viewport to look around and fly. Use **WASD**
 
 ## Build
 
-Install CMake 3.22 or later, Ninja, and a C/C++17 toolchain. The first configure downloads the pinned raylib 5.5 source archive and verifies its SHA-256 checksum. Running the viewer requires OpenGL 3.3.
+Install CMake 3.22 or later, Ninja, and a C/C++17 toolchain. The first configure downloads pinned raylib 5.5, yaml-cpp, and Native File Dialog Extended source archives and verifies their SHA-256 checksums. Running the viewer requires OpenGL 3.3.
 
 | Platform | Debug preset | Release preset | Executable |
 | --- | --- | --- | --- |
@@ -35,7 +35,7 @@ cmake --build --preset windows-release
 .\out\build\windows-release\evobuilder.exe
 ```
 
-On Debian or Ubuntu, install the compiler, Ninja, CMake and the X11/OpenGL development headers with `sudo apt install build-essential cmake ninja-build xorg-dev libgl1-mesa-dev`.
+On Debian or Ubuntu, install the build dependencies with `sudo apt install build-essential cmake ninja-build pkg-config xorg-dev libgl1-mesa-dev libdbus-1-dev`. The folder picker requires `xdg-desktop-portal` 1.7.1 or later and a FileChooser backend for your desktop environment. [Native File Dialog Extended Linux setup](https://github.com/btzy/nativefiledialog-extended/tree/v1.3.0#using-xdg-desktop-portal-on-linux)
 
 ```sh
 cmake --preset linux-release
@@ -43,4 +43,4 @@ cmake --build --preset linux-release
 ./out/build/linux-release/evobuilder
 ```
 
-Use the corresponding debug preset in both commands for a debug build. For an offline configure, add `-DFETCHCONTENT_SOURCE_DIR_RAYLIB=/absolute/path/to/raylib-5.5` to the first command.
+Use the corresponding debug preset in both commands for a debug build. For an offline configure, point `FETCHCONTENT_SOURCE_DIR_RAYLIB`, `FETCHCONTENT_SOURCE_DIR_YAML-CPP`, and `FETCHCONTENT_SOURCE_DIR_NATIVEFILEDIALOG` at local source trees using CMake's `-D` options.

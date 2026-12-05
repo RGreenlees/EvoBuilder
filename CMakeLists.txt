@@ -15,11 +15,22 @@ FetchContent_Declare(raylib
     URL https://codeload.github.com/raysan5/raylib/tar.gz/c1ab645ca298a2801097931d1079b10ff7eb9df8
     URL_HASH SHA256=be3443c3fb97f7cbd18ae3f0ea2a73e6c1486128df33b639dce7e44070fc285d
 )
-FetchContent_MakeAvailable(raylib)
+set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(YAML_CPP_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+set(NFD_PORTAL ON CACHE BOOL "" FORCE)
+FetchContent_Declare(yaml-cpp
+    URL https://codeload.github.com/jbeder/yaml-cpp/tar.gz/refs/tags/0.8.0
+    URL_HASH SHA256=fbe74bbdcee21d656715688706da3c8becfd946d92cd44705cc6098bb23b3a16
+)
+FetchContent_Declare(nativefiledialog
+    URL https://codeload.github.com/btzy/nativefiledialog-extended/tar.gz/refs/tags/v1.3.0
+    URL_HASH SHA256=2fea19102cf4d5283a80fb87a784792166988e85bb92baa962d34f72b22dcc1a
+)
+FetchContent_MakeAvailable(raylib yaml-cpp nativefiledialog)
 
-add_executable(evobuilder src/main.cpp src/map.cpp src/renderer.cpp)
+add_executable(evobuilder src/main.cpp src/map.cpp src/profiles.cpp src/renderer.cpp)
 set_target_properties(evobuilder PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
-target_link_libraries(evobuilder PRIVATE raylib)
+target_link_libraries(evobuilder PRIVATE raylib yaml-cpp::yaml-cpp nfd::nfd)
 if(WIN32)
     set_target_properties(evobuilder PROPERTIES WIN32_EXECUTABLE YES)
     if(MSVC)

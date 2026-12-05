@@ -1,9 +1,12 @@
 #include "renderer.hpp"
+#include "profiles.hpp"
+#include <nfd.h>
 #include <raymath.h>
 #include <rlgl.h>
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 
 namespace {
 namespace fs = std::filesystem;
@@ -35,124 +38,198 @@ void button(Rectangle rect, const std::string& title, bool enabled = true) {
     clipped(title, int(rect.x) + 10, int(rect.y) + 8, int(rect.width) - 20, 16, enabled ? text : muted);
 }
 
-struct FolderPicker {
-    bool open = false;
-    bool replacePath = false;
-    fs::path current;
-    std::vector<fs::path> folders;
-    std::string input, error;
-    int first = 0;
-    static constexpr int rows = 7, rowHeight = 30;
-
-    void navigate(const fs::path& path) {
-        std::error_code ec;
-        fs::directory_iterator it(path, ec), end;
-        if (ec) {
-            error = "Could not open this folder.";
-            return;
+void editName(std::string& name, bool& replace) {
+    const bool control = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    if (control && IsKeyPressed(KEY_A)) replace = true;
+    if (control && IsKeyPressed(KEY_V)) {
+        if (const char* clipboard = GetClipboardText(); clipboard && *clipboard) {
+            if (replace) name.clear();
+            for (; *clipboard; ++clipboard)
+                if (static_cast<unsigned char>(*clipboard) >= 32 && *clipboard != 127) name += *clipboard;
+            replace = false;
         }
-        current = path.lexically_normal();
-        input = current.u8string();
-        replacePath = false;
+    }
+    for (int key = GetCharPressed(); key > 0; key = GetCharPressed()) {
+        if (key < 32 || key == 127) continue;
+        if (replace) name.clear();
+        replace = false;
+        int length = 0;
+        const char* bytes = CodepointToUTF8(key, &length);
+        name.append(bytes, length);
+    }
+    if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
+        if (replace) name.clear();
+        else if (!name.empty()) {
+            auto tail = name.size() - 1;
+            while (tail && (static_cast<unsigned char>(name[tail]) & 0xc0) == 0x80) --tail;
+            name.resize(tail);
+        }
+        replace = false;
+    }
+}
+
+void browseModFolder(fs::path& directory, std::string& error) {
+    if (NFD_Init() != NFD_OKAY) {
+        error = "Could not open the system folder picker.";
+        TraceLog(LOG_WARNING, "Folder picker: %s", NFD_GetError());
+        return;
+    }
+
+    const auto initial = directory.u8string();
+    nfdpickfolderu8args_t args{};
+    args.defaultPath = initial.empty() ? nullptr : initial.c_str();
+#ifdef _WIN32
+    args.parentWindow = {NFD_WINDOW_HANDLE_TYPE_WINDOWS, GetWindowHandle()};
+#endif
+    nfdu8char_t* path = nullptr;
+    const auto result = NFD_PickFolderU8_With(&path, &args);
+    std::unique_ptr<nfdu8char_t, decltype(&NFD_FreePathU8)> chosen(path, NFD_FreePathU8);
+    if (result == NFD_ERROR) {
+        error = "Could not open the system folder picker.";
+        TraceLog(LOG_WARNING, "Folder picker: %s", NFD_GetError());
+    }
+    if (result == NFD_OKAY) {
+        directory = fs::u8path(chosen.get());
         error.clear();
-        folders.clear();
-        for (; it != end; it.increment(ec))
-            if (it->is_directory(ec)) folders.push_back(it->path());
-        std::sort(folders.begin(), folders.end());
-        first = 0;
     }
+    chosen.reset();
+    NFD_Quit();
+}
 
-    Rectangle bounds() const {
-        return {float(GetScreenWidth() - 600) / 2, float(GetScreenHeight() - 400) / 2, 600, 400};
-    }
+std::optional<evo::Profile> chooseProfile(const fs::path& directory, const fs::path& previous) {
+    const auto profiles = evo::loadProfiles(directory);
+    int selected = profiles.empty() ? -1 : 0;
+    for (int i = 0; i < int(profiles.size()); ++i)
+        if (profiles[i].file == previous) selected = i;
 
-    std::optional<fs::path> update(bool click) {
-        if (IsKeyPressed(KEY_ESCAPE)) { open = false; return {}; }
-        auto box = bounds();
-        const Rectangle list{box.x + 20, box.y + 110, 560, rows * rowHeight};
-        const Rectangle pathField{box.x + 20, box.y + 54, 488, 34};
-        if (click && hover(pathField)) replacePath = true;
-        const bool control = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
-        if (control && IsKeyPressed(KEY_A)) replacePath = true;
-        if (control && IsKeyPressed(KEY_V)) {
-            if (const char* clipboard = GetClipboardText()) {
-                input = clipboard;
-                replacePath = false;
+    constexpr int visibleRows = 8, rowHeight = 37;
+    const int maxFirst = std::max(0, int(profiles.size()) - visibleRows);
+    int first = std::clamp(selected - visibleRows + 1, 0, maxFirst);
+    std::optional<evo::Profile> draft;
+    bool nameFocused = false, replaceName = false;
+    std::string error;
+
+    while (!WindowShouldClose()) {
+        const int x = (GetScreenWidth() - 680) / 2, y = (GetScreenHeight() - 454) / 2;
+        const Rectangle card{float(x), float(y), 680, 454};
+        const Rectangle list{card.x + 20, card.y + 99, 230, visibleRows * rowHeight};
+        const Rectangle create{list.x, card.y + 401, list.width, 34};
+        const Rectangle nameField{card.x + 274, card.y + 143, 386, 34};
+        const Rectangle browse{card.x + 274, card.y + 267, 158, 34};
+        const Rectangle secondary{card.x + 416, card.y + 401, 80, 34};
+        const Rectangle primary{card.x + 506, card.y + 401, 154, 34};
+        const auto row = [&](int i) {
+            return Rectangle{list.x, list.y + i * rowHeight, list.width, rowHeight - 3};
+        };
+        const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+
+        if (hover(list))
+            first = std::clamp(first - int(std::round(GetMouseWheelMove())), 0, maxFirst);
+        if (draft && (IsKeyPressed(KEY_ESCAPE) || (click && hover(secondary)))) {
+            draft.reset();
+            error.clear();
+        } else if (click && hover(create)) {
+            if (!draft) {
+                draft = evo::Profile{};
+                nameFocused = true;
+                replaceName = false;
+                error.clear();
             }
-        }
-        for (int key = GetCharPressed(); key > 0; key = GetCharPressed()) {
-            if (replacePath) input.clear();
-            replacePath = false;
-            int length = 0;
-            const char* bytes = CodepointToUTF8(key, &length);
-            input.append(bytes, length);
-        }
-        if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
-            if (replacePath) input.clear();
-            else if (!input.empty()) {
-                std::size_t tail = input.size() - 1;
-                while (tail && (static_cast<unsigned char>(input[tail]) & 0xc0) == 0x80) --tail;
-                input.resize(tail);
-            }
-            replacePath = false;
-        }
-        if (hover(list)) {
-            first = std::clamp(first - int(GetMouseWheelMove()), 0,
-                               std::max(0, int(folders.size()) + 1 - rows));
-            if (click) {
-                int index = first + int((GetMouseY() - list.y) / rowHeight);
-                if (index == 0 && current.has_parent_path()) navigate(current.parent_path());
-                if (index > 0 && index <= int(folders.size())) navigate(folders[index - 1]);
-            }
-        }
-        if (click && hover({box.x + 344, box.y + 348, 96, 34})) open = false;
-        const bool go = IsKeyPressed(KEY_ENTER) || (click && hover({box.x + 518, box.y + 54, 62, 34}));
-        const bool use = click && hover({box.x + 450, box.y + 348, 130, 34});
-        if (!go && !use) return {};
-        try {
-            auto value = input;
-            if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
-                value = value.substr(1, value.size() - 2);
-            auto path = fs::u8path(value);
-            if (path.is_relative()) path = current / path;
-            if (go) navigate(path);
-            else {
-                std::error_code ec;
-                fs::directory_iterator maps(path / "maps", ec);
-                if (!ec) {
-                    open = false;
-                    path = path.lexically_normal();
-                    if (path.has_relative_path() && !path.has_filename()) path = path.parent_path();
-                    return path;
+        } else if (draft) {
+            if (click) nameFocused = hover(nameField);
+            if (nameFocused) editName(draft->name, replaceName);
+            if (click && hover(browse)) browseModFolder(draft->modDirectory, error);
+            const bool submit = (click && hover(primary)) || (nameFocused && IsKeyPressed(KEY_ENTER));
+            if (submit && !draft->modDirectory.empty()) {
+                try {
+                    evo::saveProfile(directory, *draft);
+                    return draft;
+                } catch (const std::exception& e) {
+                    error = e.what();
                 }
-                error = "Choose a mod folder containing a readable maps subfolder.";
             }
-        } catch (const fs::filesystem_error&) {
-            error = "Invalid folder path.";
+        } else {
+            if (click && hover(list)) {
+                const int index = int((GetMouseY() - list.y) / rowHeight);
+                if (first + index < int(profiles.size()) && hover(row(index))) {
+                    selected = first + index;
+                    error.clear();
+                }
+            }
+            if (selected >= 0 && click && hover(secondary)) {
+                draft = profiles[selected];
+                nameFocused = true;
+                replaceName = false;
+                error.clear();
+            }
+            if (selected >= 0 && ((click && hover(primary)) || IsKeyPressed(KEY_ENTER))) {
+                error = evo::profileProblem(profiles[selected]);
+                if (error.empty()) return profiles[selected];
+            }
         }
-        return {};
-    }
 
-    void draw() const {
-        auto box = bounds();
-        const int x = int(box.x), y = int(box.y);
-        DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Fade(BLACK, 0.65f));
-        DrawRectangleRec(box, panel);
-        DrawRectangleLinesEx(box, 1, line);
-        label("Choose a mod folder", x + 20, y + 16, 23, text);
-        button({box.x + 20, box.y + 54, 488, 34}, input);
-        DrawRectangleLinesEx({box.x + 20, box.y + 54, 488, 34}, 1, replacePath ? accent : line);
-        button({box.x + 518, box.y + 54, 62, 34}, "Go");
-        for (int row = 0; row < rows && first + row <= int(folders.size()); ++row) {
-            const int index = first + row;
-            button({box.x + 20, box.y + 110 + row * rowHeight, 560, rowHeight},
-                   index == 0 ? "..  Parent folder" : folders[index - 1].filename().u8string());
+        BeginDrawing();
+        ClearBackground(background);
+        DrawRectangleRec(card, panel);
+        DrawRectangleLinesEx(card, 1, line);
+        label("Profile Management", x + 20, y + 17, 27, text);
+        DrawLine(x + 20, y + 58, x + 660, y + 58, line);
+        DrawLine(x + 262, y + 72, x + 262, y + 435, line);
+        label("Saved profiles", x + 20, y + 73, 17, muted);
+        if (profiles.empty()) label("No saved profiles", x + 20, y + 107, 16, muted);
+        for (int i = 0; i < visibleRows && first + i < int(profiles.size()); ++i) {
+            const auto rect = row(i);
+            button(rect, profiles[first + i].name, !draft);
+            if (first + i == selected) DrawRectangleLinesEx(rect, 1, accent);
         }
-        clipped(error, x + 20, y + 323, 560, 15, warning);
-        button({box.x + 344, box.y + 348, 96, 34}, "Cancel");
-        button({box.x + 450, box.y + 348, 130, 34}, "Use Folder");
+        if (maxFirst) {
+            const auto track = list.height / float(profiles.size());
+            DrawRectangle(int(list.x + list.width) + 4, int(list.y + first * track), 3,
+                          std::max(4, int(visibleRows * track)), accent);
+        }
+        button(create, "New Profile", !draft);
+
+        const evo::Profile* profile = draft ? &*draft : selected < 0 ? nullptr : &profiles[selected];
+        if (profile) {
+            clipped(draft ? (draft->file.empty() ? "New profile" : "Edit profile") : profile->name,
+                    x + 274, y + 75, 386, 23, text);
+            if (draft) {
+                label("Profile name", x + 274, y + 120, 16, muted);
+                DrawRectangleRec(nameField, surface);
+                DrawRectangleLinesEx(nameField, 1, nameFocused ? accent : line);
+                const auto width = MeasureTextEx(uiFont, draft->name.c_str(), 16, letterSpacing(16)).x;
+                BeginScissorMode(x + 284, y + 150, 366, 23);
+                const int nameX = x + 284 - std::max(0, int(width) - 362);
+                if (nameFocused && replaceName) DrawRectangle(x + 284, y + 150, 366, 21, line);
+                label(draft->name, nameX, y + 151, 16, text);
+                if (nameFocused && !replaceName && int(GetTime() * 2) % 2 == 0)
+                    DrawRectangle(nameX + int(width) + 2, y + 152, 1, 17, accent);
+                EndScissorMode();
+            }
+            label("Mod directory", x + 274, y + 199, 16, muted);
+            if (profile->modDirectory.empty()) {
+                label("No folder selected", x + 274, y + 226, 16, muted);
+            } else {
+                const auto path = profile->modDirectory.u8string();
+                const auto width = int(std::ceil(MeasureTextEx(uiFont, path.c_str(), 16, letterSpacing(16)).x));
+                if (width > 386) {
+                    label("...", x + 274, y + 226, 16, muted);
+                    BeginScissorMode(x + 294, y + 226, 366, 20);
+                    label(path, x + 660 - width, y + 226, 16, text);
+                    EndScissorMode();
+                } else label(path, x + 274, y + 226, 16, text);
+            }
+            if (draft) button(browse, "Browse...");
+            button(secondary, draft ? "Cancel" : "Edit");
+            button(primary, draft ? "Save & Use" : "Use Profile", !profile->modDirectory.empty());
+            clipped(error, x + 274, y + 365, 386, 15, warning);
+        } else {
+            label("Create a profile to choose your mod folder.", x + 274, y + 103, 16, muted);
+        }
+        EndDrawing();
     }
-};
+    return {};
+}
 
 struct Camera {
     Vector3 eye{};
@@ -208,20 +285,19 @@ Font loadFont() {
 }
 
 void viewer() {
-    const fs::path directory = fs::path(GetApplicationDirectory());
-    auto maps = evo::listMaps(directory);
+    const auto directory = evo::profileDirectory(GetApplicationDirectory());
+    auto profile = chooseProfile(directory, {});
+    if (!profile) return;
+    auto maps = evo::listMaps(profile->modDirectory / "maps");
     int selected = -1, firstRow = 0;
     bool open = false, baked = true, flying = false;
-    bool modOpen = false;
     bool hullOpen = false;
     int hull = 0;
     const std::array<std::string, 4> hullNames{"None", "Hull 1", "Hull 2", "Hull 3"};
     std::string hullStatus;
-    std::optional<fs::path> modDirectory;
-    std::vector<fs::path> recentMods;
-    FolderPicker picker;
-    int brightness = 50;
+    int savedBrightness = profile->brightness;
     bool draggingBrightness = false;
+    bool brightnessSaveFailed = false;
     Camera camera, home;
     std::unique_ptr<evo::Scene> scene;
     std::string error, failedFile;
@@ -229,19 +305,17 @@ void viewer() {
     std::vector<std::string> missingWads;
     RenderTexture2D target{};
 
-    auto setMod = [&](std::optional<fs::path> path) {
-        if (path) {
-            recentMods.erase(std::remove(recentMods.begin(), recentMods.end(), *path), recentMods.end());
-            recentMods.insert(recentMods.begin(), *path);
-            if (recentMods.size() > 5) recentMods.pop_back();
+    auto persistBrightness = [&] {
+        if (profile->brightness == savedBrightness) return;
+        try {
+            evo::saveProfileBrightness(*profile);
+            savedBrightness = profile->brightness;
+            brightnessSaveFailed = false;
+        } catch (const std::exception& e) {
+            profile->brightness = savedBrightness;
+            brightnessSaveFailed = true;
+            TraceLog(LOG_WARNING, "Brightness: %s", e.what());
         }
-        modDirectory = std::move(path);
-        maps = evo::listMaps(modDirectory ? *modDirectory / "maps" : directory);
-        selected = -1;
-        firstRow = 0;
-        error.clear();
-        hullStatus.clear();
-        scene.reset();
     };
 
     auto updateHull = [&] {
@@ -261,9 +335,8 @@ void viewer() {
     auto select = [&](int index) {
         open = false;
         try {
-            auto map = modDirectory
-                ? evo::loadMap(maps[index], *modDirectory, modDirectory->parent_path() / "valve")
-                : evo::loadMap(maps[index], fs::current_path());
+            const auto& modDirectory = profile->modDirectory;
+            auto map = evo::loadMap(maps[index], modDirectory, modDirectory.parent_path() / "valve");
             auto next = std::make_unique<evo::Scene>();
             next->upload(map);
             home.setHome(map);
@@ -284,32 +357,38 @@ void viewer() {
 
     while (!WindowShouldClose()) {
         int w = GetScreenWidth(), h = GetScreenHeight();
-        int viewWidth = std::max(1, w - sidebar);
-        const Rectangle modSelector{16, 94, sidebar - 32, 36}, selector{16, 158, sidebar - 32, 36};
+        int viewWidth = std::max(1, w - 2 * sidebar);
+        const Rectangle selector{16, 158, sidebar - 32, 36};
+        const Rectangle switchProfile{float(w - sidebar + 16), 16, sidebar - 32, 36};
         const Rectangle bakedButton{16, 254, 110, 36}, brightButton{130, 254, 114, 36};
         constexpr int trackStart = 22, trackEnd = sidebar - 22, trackY = 338;
         const Rectangle slider{16, trackY - 12, sidebar - 32, 24};
         const Rectangle hullSelector{16, 379, sidebar - 32, 36};
-        constexpr int modListY = 132, listY = 196, rowH = 32;
+        constexpr int listY = 196, rowH = 32;
         const Rectangle hullList{16, 417, sidebar - 32, float(hullNames.size() * rowH)};
-        const Rectangle modList{16, modListY, sidebar - 32, float((recentMods.size() + 2) * rowH)};
         int rows = std::min(int(maps.size()), std::max(1, (h - listY - 16) / rowH));
         firstRow = std::clamp(firstRow, 0, int(maps.size()) - rows);
         Rectangle list{16, listY, sidebar - 32, float(rows * rowH)};
         bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
-        if (picker.open) {
-            if (auto path = picker.update(click)) setMod(std::move(path));
-        } else if (modOpen) {
-            if (IsKeyPressed(KEY_ESCAPE) || click) modOpen = false;
-            if (click && hover(modList)) {
-                int index = (GetMouseY() - modListY) / rowH;
-                if (index == 0) {
-                    picker.open = true;
-                    picker.navigate(modDirectory ? *modDirectory : directory);
-                } else if (index == 1) setMod(std::nullopt);
-                else if (index - 2 < int(recentMods.size())) setMod(recentMods[index - 2]);
-            }
-        } else if (hullOpen) {
+        if (!flying && click && hover(switchProfile)) {
+            persistBrightness();
+            const auto previous = profile->file;
+            scene.reset();
+            if (target.id) UnloadRenderTexture(target);
+            target = {};
+            profile = chooseProfile(directory, previous);
+            if (!profile) break;
+            savedBrightness = profile->brightness;
+            brightnessSaveFailed = false;
+            maps = evo::listMaps(profile->modDirectory / "maps");
+            selected = -1;
+            firstRow = 0;
+            open = hullOpen = draggingBrightness = false;
+            error.clear();
+            hullStatus.clear();
+            continue;
+        }
+        if (hullOpen) {
             if (IsKeyPressed(KEY_ESCAPE) || click) hullOpen = false;
             if (click && hover(hullList)) {
                 const int choice = std::min(int(hullNames.size()) - 1, (GetMouseY() - int(hullList.y)) / rowH);
@@ -329,7 +408,6 @@ void viewer() {
                 else open = false;
             }
         } else if (!flying) {
-            if (click && hover(modSelector)) modOpen = true;
             if (click && hover(hullSelector)) hullOpen = true;
             if (click && hover(selector) && !maps.empty()) {
                 open = true;
@@ -337,15 +415,23 @@ void viewer() {
             }
             if (click && hover(bakedButton)) baked = true;
             if (click && hover(brightButton)) baked = false;
-            if (click && hover(slider)) draggingBrightness = true;
-            if (draggingBrightness) {
-                brightness = std::clamp(int(std::lround(100.f * (GetMouseX() - trackStart) /
-                                                      (trackEnd - trackStart))), 0, 100);
-                draggingBrightness = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsWindowFocused();
+            if (baked && click && hover(slider)) {
+                draggingBrightness = true;
+                brightnessSaveFailed = false;
             }
-            if (!draggingBrightness && scene && GetMouseX() >= sidebar && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+            if (!draggingBrightness && scene && GetMouseX() >= sidebar && GetMouseX() < w - sidebar &&
+                IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
                 DisableCursor();
                 flying = true;
+            }
+        }
+        if (draggingBrightness) {
+            if (baked && IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsWindowFocused()) {
+                profile->brightness = std::clamp(int(std::lround(100.f * (GetMouseX() - trackStart) /
+                                                               (trackEnd - trackStart))), 0, 100);
+            } else {
+                draggingBrightness = false;
+                persistBrightness();
             }
         }
         if (flying) {
@@ -354,9 +440,9 @@ void viewer() {
                 flying = false;
             } else camera.move();
         }
-        if (scene && !picker.open && IsKeyPressed(KEY_R)) camera = home;
+        if (scene && IsKeyPressed(KEY_R)) camera = home;
 
-        if (scene && w > sidebar && h > 0) {
+        if (scene && w > 2 * sidebar && h > 0) {
             if (target.texture.width != viewWidth || target.texture.height != h) {
                 if (target.id) UnloadRenderTexture(target);
                 target = LoadRenderTexture(viewWidth, h);
@@ -365,7 +451,7 @@ void viewer() {
             ClearBackground(background);
             const auto view = camera.view();
             BeginMode3D(view);
-            scene->draw(baked, brightness / 100.f, view);
+            scene->draw(baked, profile->brightness / 100.f, view);
             scene->drawHull();
             EndMode3D();
             EndTextureMode();
@@ -376,11 +462,12 @@ void viewer() {
         if (scene && target.id) {
             DrawTextureRec(target.texture, {0, 0, float(viewWidth), -float(h)}, {float(sidebar), 0}, WHITE);
         } else {
-            centered(maps.empty() ? "No BSP files found" : "Select a map", cx, h / 2 - 30, 28, text);
-            centered(!maps.empty() ? "Choose a BSP from the map list." :
-                     modDirectory ? "This mod's maps folder has no BSP files." :
-                                    "Choose a GoldSrc mod folder to list its maps.",
-                     cx, h / 2 + 12, 16, muted);
+            BeginScissorMode(sidebar, 0, viewWidth, h);
+            centered(maps.empty() ? "No BSP files found" : "Select a map", cx, h / 2 - 30,
+                     viewWidth < 250 ? 23 : 28, text);
+            centered(maps.empty() ? "Check the mod's maps folder." : "Choose a BSP from the map list.",
+                     cx, h / 2 + 12, viewWidth < 250 ? 14 : 16, muted);
+            EndScissorMode();
         }
         if (!error.empty()) {
             DrawRectangle(sidebar, 0, viewWidth, 64, surface);
@@ -389,6 +476,11 @@ void viewer() {
         }
         DrawRectangle(0, 0, sidebar, h, panel);
         DrawLine(sidebar - 1, 0, sidebar - 1, h, line);
+        DrawRectangle(w - sidebar, 0, sidebar, h, panel);
+        DrawLine(w - sidebar, 0, w - sidebar, h, line);
+        button(switchProfile, "Switch Profile");
+        if (brightnessSaveFailed)
+            label("Could not save brightness.", w - sidebar + 16, 70, 15, warning);
         label("EvoBuilder", 16, 16, 27, text);
         DrawLine(16, 56, 244, 56, line);
         auto dropdown = [&](Rectangle rect, const std::string& title, bool active) {
@@ -398,8 +490,8 @@ void viewer() {
             DrawLine(222, y + 16, 227, y + 21, accent);
             DrawLine(227, y + 21, 232, y + 16, accent);
         };
-        label("Mod Directory", 16, 70, 16, muted);
-        dropdown(modSelector, modDirectory ? modDirectory->filename().u8string() : "Local files", true);
+        label("Profile", 16, 70, 16, muted);
+        clipped(profile->name, 16, 98, sidebar - 32, 17, text);
         label("Map", 16, 134, 16, muted);
         dropdown(selector, selected < 0 ? "Choose a BSP" : maps[selected].filename().u8string(), !maps.empty());
         label("Lighting", 16, 229, 16, muted);
@@ -408,11 +500,12 @@ void viewer() {
         centered("Baked", 71, 262, 16, baked ? panel : text);
         centered("Full-bright", 187, 262, 16, baked ? text : panel);
         label("Brightness", 16, 304, 16, muted);
-        centered(std::to_string(brightness) + "%", 221, 304, 16, text);
+        const int brightness = baked ? profile->brightness : evo::defaultBrightness;
+        centered(std::to_string(brightness) + "%", 221, 304, 16, baked ? text : muted);
         int thumb = trackStart + int(std::lround((trackEnd - trackStart) * brightness / 100.f));
         DrawRectangle(trackStart, trackY - 2, trackEnd - trackStart, 4, line);
-        DrawRectangle(trackStart, trackY - 2, thumb - trackStart, 4, accent);
-        DrawCircle(thumb, trackY, 6, draggingBrightness || hover(slider) ? text : accent);
+        if (baked) DrawRectangle(trackStart, trackY - 2, thumb - trackStart, 4, accent);
+        DrawCircle(thumb, trackY, 6, baked ? (draggingBrightness || hover(slider) ? text : accent) : muted);
         label("Collision Hull", 16, 355, 16, muted);
         dropdown(hullSelector, hullNames[hull], true);
         if (scene) {
@@ -447,19 +540,13 @@ void viewer() {
                 DrawRectangle(240, int(list.y + firstRow * track), 3, std::max(4, int(rows * track)), accent);
             }
         }
-        if (modOpen) {
-            button({modList.x, modList.y, modList.width, rowH}, "Browse...");
-            button({modList.x, modList.y + rowH, modList.width, rowH}, "Local files");
-            for (std::size_t i = 0; i < recentMods.size(); ++i)
-                button({modList.x, modList.y + (i + 2) * rowH, modList.width, rowH}, recentMods[i].u8string());
-        }
         if (hullOpen) {
             for (std::size_t i = 0; i < hullNames.size(); ++i)
                 button({hullList.x, hullList.y + i * rowH, hullList.width, rowH}, hullNames[i]);
         }
-        if (picker.open) picker.draw();
         EndDrawing();
     }
+    if (profile) persistBrightness();
     if (flying) EnableCursor();
     if (target.id) UnloadRenderTexture(target);
 }
