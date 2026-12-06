@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -344,7 +345,7 @@ struct Geometry {
     std::set<int> missing;
 
     void face(View f, Vec3 origin, int additiveAmount, float conveyorSpeed,
-              Liquid brushLiquid, int brushOpacity) {
+              Liquid brushLiquid, int brushOpacity, int entity) {
         auto info = lumps[6].record(f.u16(10), 40);
         int texture = info.i32(32);
         TextureRef ref;
@@ -410,11 +411,11 @@ struct Geometry {
             std::reverse(polygon.begin() + 1, polygon.end());
 
         auto& batch = [&]() -> std::vector<Vertex>& {
-            if (liquid == Liquid::none) return map.batches[{ref.id, page, blend, scrollRate}];
+            if (liquid == Liquid::none) return map.batches[{ref.id, page, blend, scrollRate, entity}];
             float opacity = liquid == Liquid::lava ? 0.88f : liquid == Liquid::slime ? 0.72f : 0.55f;
             if (brushOpacity >= 0) opacity = brushOpacity / 255.f;
             float speed = liquid == Liquid::water ? 1.f : 0.65f;
-            map.liquids.push_back({ref.id, page, opacity, speed, {}});
+            map.liquids.push_back({ref.id, page, entity, opacity, speed, {}});
             return map.liquids.back().vertices;
         }();
         for (int j = 1; j + 1 < count; ++j)
@@ -423,26 +424,76 @@ struct Geometry {
     }
 
     void model(std::size_t index, Vec3 origin, int additiveAmount = -1, float conveyorSpeed = 0.f,
-               Liquid brushLiquid = Liquid::none, int brushOpacity = -1) {
+               Liquid brushLiquid = Liquid::none, int brushOpacity = -1, int entity = noEntity) {
         auto m = lumps[14].record(index, 64);
         std::size_t first = m.u32(56), count = m.u32(60), total = lumps[7].size / 20;
         require(first <= total && count <= total - first, "Invalid brush model face range.");
         for (std::size_t i = 0; i < count; ++i)
-            face(lumps[7].record(first + i, 20), origin, additiveAmount, conveyorSpeed, brushLiquid, brushOpacity);
+            face(lumps[7].record(first + i, 20), origin, additiveAmount, conveyorSpeed,
+                 brushLiquid, brushOpacity, entity);
     }
 };
 
 Vec3 parseOrigin(const Entity& entity) {
     Vec3 point{};
     std::istringstream input(field(entity, "origin"));
-    input >> point[0] >> point[1] >> point[2];
-    return point;
+    if (input >> point[0] >> point[1] >> point[2] &&
+        std::all_of(point.begin(), point.end(), [](float v) { return std::isfinite(v); }))
+        return point;
+    return {};
+}
+
+bool includedByDefault(const std::string& type) {
+    return type != "func_illusionary" && type != "func_plat" && type != "func_train" &&
+           type != "func_door" && type != "func_button";
 }
 
 bool isTriggerVolume(const std::string& type) {
     return type.rfind("trigger_", 0) == 0 || type == "func_ladder" || type == "func_buyzone" ||
            type == "func_bomb_target" || type == "func_hostage_rescue" ||
            type == "func_escapezone" || type == "func_vip_safetyzone";
+}
+
+int entityInt(const Entity& entity, const char* key) {
+    int value = 0;
+    std::istringstream(field(entity, key)) >> value;
+    return value;
+}
+
+bool isNonBlocking(const Entity& entity, const std::string& type) {
+    constexpr std::string_view nonBlockingBrushes[]{
+        "env_bubbles", "func_friction", "func_monsterclip", "func_mortar_field",
+        "func_tankcontrols", "func_traincontrols", "func_vehiclecontrols"
+    };
+    if (type.empty() || type.rfind("info_", 0) == 0 || type == "cycler" ||
+        type.rfind("cycler_", 0) == 0 || type == "light" ||
+        type.rfind("light_", 0) == 0 || isTriggerVolume(type) ||
+        std::find(std::begin(nonBlockingBrushes), std::end(nonBlockingBrushes), type) !=
+            std::end(nonBlockingBrushes))
+        return true;
+
+    const auto flags = entityInt(entity, "spawnflags");
+    if (type == "func_conveyor") return flags & 2;
+    if (type == "func_rotating") return flags & 64;
+    if (type == "func_rot_button") return flags & 1;
+    if (type == "func_door_rotating" || type == "func_train" || type == "func_tracktrain" ||
+        type == "func_pendulum") return flags & 8;
+    if (type == "func_door" || type == "func_water") return (flags & 8) || entityInt(entity, "skin") != 0;
+    if (type == "monster_generic") return flags & 4;
+    return false;
+}
+
+bool canBlockAsPointEntity(std::string_view type) {
+    // BSPs do not carry runtime bounding boxes for point entities.
+    constexpr std::string_view blockingTypes[]{
+        "hostage_entity", "monster_alien_controller", "monster_alien_grunt",
+        "monster_alien_slave", "monster_apache", "monster_barney", "monster_bigmomma",
+        "monster_bullchicken", "monster_gargantua", "monster_generic", "monster_gman",
+        "monster_headcrab", "monster_houndeye", "monster_human_assassin", "monster_human_grunt",
+        "monster_ichthyosaur", "monster_leech", "monster_miniturret", "monster_scientist",
+        "monster_sentry", "monster_snark", "monster_tentacle", "monster_turret", "monster_zombie"
+    };
+    return std::find(std::begin(blockingTypes), std::end(blockingTypes), type) != std::end(blockingTypes);
 }
 
 std::array<View, 15> bspLumps(const Bytes& bytes) {
@@ -482,6 +533,193 @@ struct ClipNode { std::size_t plane; std::array<int, 2> children; };
 
 constexpr double hullEpsilon = 0.001;
 constexpr int solidContents = -2;
+
+struct ClipTree {
+    std::vector<ClipPlane> planes;
+    std::vector<ClipNode> nodes;
+};
+
+ClipTree readClipTree(const std::array<View, 15>& lumps) {
+    ClipTree tree;
+    require(lumps[1].size % 20 == 0 && lumps[9].size % 8 == 0, "Invalid collision hull lumps.");
+    for (std::size_t i = 0; i < lumps[1].size / 20; ++i) {
+        auto record = lumps[1].record(i, 20);
+        auto n = record.xyz(0);
+        Point normal{n[0], n[1], n[2]};
+        const double length = std::sqrt(dot(normal, normal));
+        require(length > 0, "Invalid collision hull plane.");
+        tree.planes.push_back({add({}, normal, 1/length), record.real(12) / length});
+    }
+    const auto count = lumps[9].size / 8;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto record = lumps[9].record(i, 8);
+        auto plane = record.u32(0);
+        require(plane < tree.planes.size(), "Invalid collision hull plane index.");
+        auto child = [&](int offset) {
+            int raw = record.u16(offset);
+            int index = raw >= 0xfff0 ? record.i16(offset) : raw;
+            require(index < int(count), "Invalid collision hull child index.");
+            return index;
+        };
+        tree.nodes.push_back({plane, {child(4), child(6)}});
+    }
+    return tree;
+}
+
+std::vector<ClipNode> readModelNodes(const std::array<View, 15>& lumps, std::size_t planeCount) {
+    const auto nodes = lumps[5], leaves = lumps[10];
+    require(nodes.size % 24 == 0 && leaves.size % 28 == 0, "Invalid brush model tree.");
+    std::vector<ClipNode> result;
+    result.reserve(nodes.size / 24);
+    for (std::size_t i = 0; i < nodes.size / 24; ++i) {
+        const auto row = nodes.record(i, 24);
+        const auto plane = row.u32(0);
+        require(plane < planeCount, "Invalid brush model plane.");
+        const auto child = [&](int offset) {
+            const int index = row.i16(offset);
+            if (index < 0)
+                return leaves.record(-index - 1, 28).i32(0) < -1 ? solidContents : -1;
+            require(std::size_t(index) < nodes.size / 24, "Invalid brush model child.");
+            return index;
+        };
+        result.push_back({plane, {child(4), child(6)}});
+    }
+    return result;
+}
+
+using ConvexVolume = std::vector<Polygon>;
+constexpr double volumeEpsilon = 1e-8;
+
+ConvexVolume boxVolume(Point mins, Point maxs) {
+    ConvexVolume box;
+    for (int axis = 0; axis < 3; ++axis) {
+        const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+        for (double side : {mins[axis], maxs[axis]}) {
+            auto a = mins, b = mins, c = maxs, d = mins;
+            a[axis] = b[axis] = c[axis] = d[axis] = side;
+            b[u] = maxs[u];
+            d[v] = maxs[v];
+            box.push_back({a, b, c, d});
+        }
+    }
+    return box;
+}
+
+ConvexVolume cutVolume(const ConvexVolume& volume, const ClipPlane& plane) {
+    ConvexVolume result;
+    Polygon cap;
+    for (const auto& face : volume) {
+        Polygon clipped;
+        auto previous = face.back();
+        auto before = plane.distance(previous);
+        for (auto point : face) {
+            const auto after = plane.distance(point);
+            if ((before < 0) != (after < 0)) {
+                const auto crossing = add(previous, add(point, previous, -1), before / (before - after));
+                clipped.push_back(crossing);
+                if (std::none_of(cap.begin(), cap.end(), [&](Point p) {
+                    const auto delta = add(p, crossing, -1);
+                    return dot(delta, delta) <= volumeEpsilon * volumeEpsilon;
+                })) cap.push_back(crossing);
+            }
+            if (after >= 0) clipped.push_back(point);
+            previous = point;
+            before = after;
+        }
+        if (clipped.size() >= 3) result.push_back(std::move(clipped));
+    }
+    if (cap.size() >= 3) {
+        Point center{};
+        for (auto p : cap) center = add(center, p, 1.0 / cap.size());
+        const Point axis = std::abs(plane.normal[2]) > 0.9 ? Point{1,0,0} : Point{0,0,1};
+        const auto u = cross(plane.normal, axis), v = cross(plane.normal, u);
+        const auto angle = [&](Point p) {
+            const auto d = add(p, center, -1);
+            return std::atan2(dot(d, v), dot(d, u));
+        };
+        std::sort(cap.begin(), cap.end(), [&](Point a, Point b) { return angle(a) < angle(b); });
+        result.push_back(std::move(cap));
+    }
+    return result;
+}
+
+double measureVolume(const ConvexVolume& volume) {
+    if (volume.empty()) return 0;
+    Point center{};
+    std::size_t count = 0;
+    for (const auto& face : volume) for (auto p : face) {
+        center = add(center, p);
+        ++count;
+    }
+    center = add({}, center, 1.0 / count);
+    double result = 0;
+    for (const auto& face : volume) {
+        const auto base = add(face[0], center, -1);
+        for (std::size_t i = 1; i + 1 < face.size(); ++i)
+            result += std::abs(dot(base, cross(add(face[i], center, -1), add(face[i+1], center, -1))));
+    }
+    return result / 6.0;
+}
+
+template<class Visit>
+void visitSolidVolumes(const std::vector<ClipPlane>& planes, const std::vector<ClipNode>& nodes,
+                       int index, const ConvexVolume& volume, Point origin,
+                       int depth, int& visits, const Visit& visit) {
+    if (volume.empty()) return;
+    if (index < 0) {
+        if (index == solidContents) visit(volume);
+        return;
+    }
+    require(depth < 512 && ++visits <= 65536 && std::size_t(index) < nodes.size(),
+            "Invalid or overly complex collision volume.");
+    const auto& node = nodes[index];
+    auto plane = planes[node.plane];
+    plane.dist += dot(plane.normal, origin);
+    bool front = false, back = false;
+    for (const auto& face : volume) for (auto p : face) {
+        const auto distance = plane.distance(p);
+        front |= distance > volumeEpsilon;
+        back |= distance < -volumeEpsilon;
+    }
+    if (front && back) {
+        visitSolidVolumes(planes, nodes, node.children[0], cutVolume(volume, plane), origin, depth + 1, visits, visit);
+        visitSolidVolumes(planes, nodes, node.children[1], cutVolume(volume, plane.reversed()), origin, depth + 1, visits, visit);
+    } else {
+        visitSolidVolumes(planes, nodes, node.children[back], volume, origin, depth + 1, visits, visit);
+    }
+}
+
+bool mostlyInsideHull3(const ClipTree& tree, const std::vector<ClipNode>& modelNodes,
+                       View world, View brush, const MapEntity& entity, Vec3 origin) {
+    constexpr int playerHull = 3;
+    const int root = world.i32(36 + 4 * playerHull);
+    if (root != solidContents && (root < 0 || std::size_t(root) >= tree.nodes.size())) return false;
+    Point mins{entity.mins[0], entity.mins[1], entity.mins[2]};
+    Point maxs{entity.maxs[0], entity.maxs[1], entity.maxs[2]};
+    double total = 0, covered = 0;
+    int clipVisits = 0;
+    const auto measure = [&](const ConvexVolume& piece) {
+        total += measureVolume(piece);
+        visitSolidVolumes(tree.planes, tree.nodes, root, piece, {}, 0, clipVisits,
+                          [&](const ConvexVolume& solid) { covered += measureVolume(solid); });
+    };
+    const int modelRoot = brush.i32(36);
+    if (modelRoot >= 0 && std::size_t(modelRoot) < modelNodes.size()) {
+        int modelVisits = 0;
+        visitSolidVolumes(tree.planes, modelNodes, modelRoot, boxVolume(mins, maxs),
+                          {origin[0], origin[1], origin[2]}, 0, modelVisits, measure);
+    }
+    if (total <= volumeEpsilon) {
+        // When no brush interior is available, use the bounds minus the compiler's border.
+        for (int a = 0; a < 3; ++a) if (maxs[a] - mins[a] > 2.0) {
+            mins[a] += 1.0;
+            maxs[a] -= 1.0;
+        }
+        total = covered = 0;
+        measure(boxVolume(mins, maxs));
+    }
+    return covered > total * (0.5 + 1e-10);
+}
 
 Polygon clip(const Polygon& polygon, const ClipPlane& plane) {
     if (polygon.empty()) return {};
@@ -633,7 +871,7 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
     auto entities = readEntities(lumps[0]);
     Map map;
     auto world = std::find_if(entities.begin(), entities.end(), [](const Entity& e) {
-        return field(e, "classname") == "worldspawn";
+        return lower(field(e, "classname")) == "worldspawn";
     });
     auto names = world == entities.end() ? std::vector<std::string>{} : wadNames(*world);
     std::vector<TextureRef> refs;
@@ -646,51 +884,111 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
     map.maxs = model.xyz(12);
     Geometry geometry{lumps, refs, map, Atlas(map.lightmaps), initialStyles(entities), {}};
     geometry.model(0, {});
+    std::optional<ClipTree> playerClip;
+    std::vector<ClipNode> modelNodes;
     for (const auto& e : entities) {
-        auto type = field(e, "classname"), brush = field(e, "model");
-        auto origin = parseOrigin(e);
-        if (!map.spawn && (type == "info_player_start" || type == "info_player_deathmatch" ||
-                           type == "info_player_teamspawn" || type == "info_player_coop" ||
-                           type == "info_player_counterterrorist" || type == "info_player_terrorist")) {
+        const auto type = field(e, "classname"), kind = lower(type), brush = field(e, "model");
+        if (kind == "worldspawn") continue;
+        const auto origin = parseOrigin(e);
+        if (!map.spawn && (kind == "info_player_start" || kind == "info_player_deathmatch" ||
+                           kind == "info_player_teamspawn" || kind == "info_player_coop" ||
+                           kind == "info_player_counterterrorist" || kind == "info_player_terrorist")) {
             float yaw = 0;
             std::istringstream(field(e, "angle")) >> yaw;
             std::istringstream angles(field(e, "angles"));
             float pitch, angleYaw;
             if (angles >> pitch >> angleYaw) yaw = angleYaw;
-            origin[2] += 28;
-            map.spawn = Spawn{origin, yaw};
+            auto eye = origin;
+            eye[2] += 28;
+            map.spawn = Spawn{eye, yaw};
         }
-        if (brush.size() < 2 || brush.front() != '*' || isTriggerVolume(type) || (type == "func_illusionary" &&
-            field(e, "rendermode") != "0" && field(e, "renderamt") == "0"))
-            continue;
+        if (isNonBlocking(e, kind)) continue;
         unsigned index = 0;
-        std::istringstream number(brush.substr(1));
-        if (number >> index && index > 0) {
-            int additiveAmount = -1;
-            if (field(e, "rendermode") == "5") {  // GoldSrc kRenderTransAdd
-                int amount = 255;
-                auto value = field(e, "renderamt");
-                if (!value.empty()) std::istringstream(value) >> amount;
-                additiveAmount = std::clamp(amount, 0, 255);
-                if (additiveAmount == 0) continue;
+        if (!brush.empty() && brush.front() == '*') std::istringstream(brush.substr(1)) >> index;
+        const bool hasBrush = index > 0 && index < lumps[14].size / 64;
+        if (!hasBrush && !canBlockAsPointEntity(kind)) continue;
+        const int id = int(map.entities.size());
+        auto& entity = map.entities.emplace_back(MapEntity{type, field(e, "name"), field(e, "targetname")});
+        entity.included = includedByDefault(kind);
+        if (!hasBrush) {
+            entity.mins = entity.maxs = origin;
+            entity.marker = origin;
+            continue;
+        }
+
+        const auto brushModel = lumps[14].record(index, 64);
+        entity.mins = brushModel.xyz(0);
+        entity.maxs = brushModel.xyz(12);
+        Vec3 center{};
+        for (int a = 0; a < 3; ++a) {
+            entity.mins[a] += origin[a];
+            entity.maxs[a] += origin[a];
+            center[a] = entity.mins[a] * 0.5f + entity.maxs[a] * 0.5f;
+        }
+        if (kind == "func_illusionary") {
+            if (!playerClip) {
+                playerClip.emplace();
+                try {
+                    *playerClip = readClipTree(lumps);
+                } catch (const std::runtime_error&) {
+                    // Rendering still works if the collision lumps are unavailable.
+                }
+                try {
+                    modelNodes = readModelNodes(lumps, playerClip->planes.size());
+                } catch (const std::runtime_error&) {
+                    // Bounds are still available for the overlap check.
+                }
             }
+            try {
+                entity.included = mostlyInsideHull3(*playerClip, modelNodes, model, brushModel, entity, origin);
+            } catch (const std::runtime_error&) {
+                // An invalid overlap tree leaves the normal excluded default in place.
+            }
+        }
+        const auto mode = field(e, "rendermode"), amount = field(e, "renderamt");
+        int additiveAmount = -1;
+        if (mode == "5") {  // GoldSrc kRenderTransAdd
+            int value = 255;
+            if (!amount.empty()) std::istringstream(amount) >> value;
+            additiveAmount = std::clamp(value, 0, 255);
+        }
+        const auto facesBefore = map.faces;
+        const bool invisibleIllusionary = kind == "func_illusionary" && mode != "0" && amount == "0";
+        if (!invisibleIllusionary && additiveAmount != 0) {
             float speed = 0.f;
-            if (type == "func_conveyor") {
+            if (kind == "func_conveyor") {
                 std::istringstream(field(e, "speed")) >> speed;
                 if (!std::isfinite(speed) || speed == 0.f) speed = 100.f;
             }
             Liquid brushLiquid = Liquid::none;
-            if (type == "func_water") {
+            if (kind == "func_water") {
                 auto skin = field(e, "skin");
                 brushLiquid = skin == "-5" ? Liquid::lava : skin == "-4" ? Liquid::slime : Liquid::water;
             }
             int opacity = -1;
-            if (field(e, "rendermode") == "2") {
-                int amount = 0;
-                if (std::istringstream(field(e, "renderamt")) >> amount) opacity = std::clamp(amount, 0, 255);
+            if (mode == "2") {
+                int value = 0;
+                if (std::istringstream(amount) >> value) opacity = std::clamp(value, 0, 255);
             }
-            geometry.model(index, origin, additiveAmount, speed, brushLiquid, opacity);
+            geometry.model(index, origin, additiveAmount, speed, brushLiquid, opacity, id);
         }
+        if (map.faces == facesBefore) entity.marker = center;
+    }
+    // Separate co-located markers so each can be picked individually.
+    std::set<Vec3> markerPositions;
+    std::map<Vec3, int> nextMarkerSlot;
+    for (auto& entity : map.entities) {
+        if (!entity.marker) continue;
+        const auto marker = *entity.marker;
+        if (!markerPositions.insert(marker).second) {
+            auto& slot = nextMarkerSlot[marker];
+            do {
+                ++slot;
+                (*entity.marker)[0] = marker[0] + float(slot % 8) * 18.f;
+                (*entity.marker)[1] = marker[1] + float(slot / 8) * 18.f;
+            } while (!markerPositions.insert(*entity.marker).second && slot <= int(map.entities.size()));
+        }
+        if (entity.mins == entity.maxs) entity.mins = entity.maxs = *entity.marker;
     }
     map.missingTextures = geometry.missing.size();
     require(map.faces > 0, "Map contains no visible faces.");
@@ -701,44 +999,15 @@ std::vector<Vec3> loadCollisionHull(const fs::path& path, int hull) {
     require(hull >= 1 && hull <= 3, "Expected expanded collision hull 1, 2 or 3.");
     auto bytes = readFile(path);
     auto lumps = bspLumps(bytes);
-    std::vector<ClipPlane> planes;
-    std::vector<ClipNode> nodes;
-    require(lumps[1].size % 20 == 0 && lumps[9].size % 8 == 0, "Invalid collision hull lumps.");
-    for (std::size_t i = 0; i < lumps[1].size / 20; ++i) {
-        auto record = lumps[1].record(i, 20);
-        auto n = record.xyz(0);
-        Point normal{n[0], n[1], n[2]};
-        const double length = std::sqrt(dot(normal, normal));
-        require(length > 0, "Invalid collision hull plane.");
-        planes.push_back({add({}, normal, 1/length), record.real(12) / length});
-    }
-    const auto count = lumps[9].size / 8;
-    for (std::size_t i = 0; i < count; ++i) {
-        auto record = lumps[9].record(i, 8);
-        auto plane = record.u32(0);
-        require(plane < planes.size(), "Invalid collision hull plane index.");
-        auto child = [&](int offset) {
-            int raw = record.u16(offset);
-            int index = raw >= 0xfff0 ? record.i16(offset) : raw;
-            require(index < int(count), "Invalid collision hull child index.");
-            return index;
-        };
-        nodes.push_back({plane, {child(4), child(6)}});
-    }
+    const auto tree = readClipTree(lumps);
     std::vector<Vec3> triangles;
-    HullBuilder builder{planes, nodes, triangles, {}};
+    HullBuilder builder{tree.planes, tree.nodes, triangles, {}};
     builder.model(lumps[14].record(0, 64), {}, hull);
     for (const auto& entity : readEntities(lumps[0])) {
         const auto model = field(entity, "model");
         if (model.empty() || model.front() != '*') continue;
-        const auto type = field(entity, "classname");
-        // Natural Selection uses room-sized info_location models as non-solid labels.
-        if (isTriggerVolume(type) || type == "func_illusionary" || type == "info_location") continue;
-        if (type == "func_conveyor") {
-            int flags = 0;
-            std::istringstream(field(entity, "spawnflags")) >> flags;
-            if (flags & 2) continue;  // Non-solid conveyor.
-        }
+        const auto type = lower(field(entity, "classname"));
+        if (type == "worldspawn" || type == "func_illusionary" || isNonBlocking(entity, type)) continue;
         unsigned index = 0;
         std::istringstream number(model.substr(1));
         if (number >> index && index > 0)

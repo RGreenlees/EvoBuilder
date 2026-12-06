@@ -3,10 +3,15 @@
 #include <rlgl.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace evo {
 namespace {
+constexpr float excludedOpacity = 0.28f;
+constexpr float markerSize = 0.25f;
+constexpr Vector3 markerDimensions{markerSize, markerSize, markerSize};
+constexpr Color markerColor{122, 178, 228, 255};
 constexpr const char* vertexShader = R"(
 #version 330
 in vec3 vertexPosition;
@@ -158,6 +163,7 @@ void Scene::drawHull() {
 }
 
 void Scene::upload(const Map& map) {
+    entities = map.entities;
     material = LoadMaterialDefault();
     material.shader = LoadShaderFromMemory(vertexShader, fragmentShader);
     if (material.shader.id == rlGetShaderIdDefault() || !IsShaderValid(material.shader))
@@ -174,7 +180,8 @@ void Scene::upload(const Map& map) {
     for (const auto& image : map.textures) textures.push_back(uploadPixels(image, false));
     for (const auto& image : map.lightmaps) lightmaps.push_back(uploadPixels(image, true));
 
-    auto uploadMesh = [](Mesh& mesh, const std::vector<Vertex>& vertices) {
+    auto uploadMesh = [](Batch& batch, const std::vector<Vertex>& vertices) {
+        auto& mesh = batch.mesh;
         mesh.vertexCount = int(vertices.size());
         mesh.triangleCount = mesh.vertexCount / 3;
         mesh.vertices = static_cast<float*>(MemAlloc(mesh.vertexCount * 3 * sizeof(float)));
@@ -184,30 +191,79 @@ void Scene::upload(const Map& map) {
         for (std::size_t i = 0; i < vertices.size(); ++i) {
             const auto& v = vertices[i];
             auto p = renderPoint(v.position);
+            batch.center = Vector3Add(batch.center, p);
             mesh.vertices[3*i] = p.x;
             mesh.vertices[3*i+1] = p.y;
             mesh.vertices[3*i+2] = p.z;
             std::copy(v.uv.begin(), v.uv.end(), mesh.texcoords + 2*i);
             std::copy(v.lightUV.begin(), v.lightUV.end(), mesh.texcoords2 + 2*i);
         }
+        batch.center = Vector3Scale(batch.center, 1.f / mesh.vertexCount);
         UploadMesh(&mesh, false);
         if (!mesh.vaoId) throw std::runtime_error("Could not upload map geometry to GPU.");
     };
     batches.reserve(map.batches.size());
     for (const auto& [key, vertices] : map.batches) {
-        const auto& [texture, page, additiveAmount, scrollRate] = key;
-        batches.push_back({{}, texture, page, additiveAmount, scrollRate});
-        uploadMesh(batches.back().mesh, vertices);
+        const auto& [texture, page, additiveAmount, scrollRate, entity] = key;
+        batches.push_back({{}, texture, page, additiveAmount, entity, scrollRate});
+        uploadMesh(batches.back(), vertices);
     }
     liquids.reserve(map.liquids.size());
     for (const auto& liquid : map.liquids) {
-        Vector3 center{};
-        for (const auto& v : liquid.vertices) center = Vector3Add(center, renderPoint(v.position));
-        center = Vector3Scale(center, 1.f / float(liquid.vertices.size()));
-        liquids.push_back({{{}, liquid.texture, liquid.lightmap, -1, 0.f},
-                           center, liquid.opacity, liquid.rippleSpeed, 0.f});
-        uploadMesh(liquids.back().surface.mesh, liquid.vertices);
+        liquids.push_back({{{}, liquid.texture, liquid.lightmap, -1, liquid.entity, 0.f},
+                           liquid.opacity, liquid.rippleSpeed});
+        uploadMesh(liquids.back().surface, liquid.vertices);
     }
+}
+
+float Scene::entityOpacity(int id) const {
+    return id == noEntity || entities[id].included ? 1.f : excludedOpacity;
+}
+
+int Scene::pick(Ray ray) const {
+    int selected = noEntity;
+    float nearest = std::numeric_limits<float>::infinity();
+    const auto consider = [&](RayCollision hit, int entity) {
+        if (hit.hit && hit.distance >= 0 &&
+            (hit.distance < nearest || (hit.distance == nearest && entity == noEntity))) {
+            nearest = hit.distance;
+            selected = entity;
+        }
+    };
+    const auto testMesh = [&](const Batch& batch, bool twoSided) {
+        const auto* v = batch.mesh.vertices;
+        for (int i = 0; i < batch.mesh.triangleCount; ++i, v += 9) {
+            const Vector3 a{v[0], v[1], v[2]}, b{v[3], v[4], v[5]}, c{v[6], v[7], v[8]};
+            if (twoSided || Vector3DotProduct(ray.direction,
+                    Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a))) < 0.f)
+                consider(GetRayCollisionTriangle(ray, a, b, c), batch.entity);
+        }
+    };
+    // World hits compete for the nearest distance without returning a selectable entity.
+    for (const auto& batch : batches) testMesh(batch, false);
+    for (const auto& liquid : liquids) testMesh(liquid.surface, true);
+    constexpr Vector3 markerHalf{markerSize / 2, markerSize / 2, markerSize / 2};
+    for (int id = 0; id < int(entities.size()); ++id) {
+        if (const auto& marker = entities[id].marker) {
+            const auto center = renderPoint(*marker);
+            consider(GetRayCollisionBox(ray, {Vector3Subtract(center, markerHalf),
+                                              Vector3Add(center, markerHalf)}), id);
+        }
+    }
+    return selected;
+}
+
+void Scene::drawSelection(int id) const {
+    const auto& selected = entities[id];
+    const auto a = renderPoint(selected.mins), b = renderPoint(selected.maxs);
+    const auto center = Vector3Lerp(a, b, 0.5f);
+    const Vector3 size{std::max(markerSize, std::abs(b.x - a.x)) + 0.05f,
+                       std::max(markerSize, std::abs(b.y - a.y)) + 0.05f,
+                       std::max(markerSize, std::abs(b.z - a.z)) + 0.05f};
+    rlDisableDepthTest();
+    DrawCubeWiresV(center, size, {108, 216, 188, 255});
+    rlDrawRenderBatchActive();
+    rlEnableDepthTest();
 }
 
 void Scene::draw(bool baked, float bakedBrightness, const Camera3D& camera) {
@@ -228,30 +284,48 @@ void Scene::draw(bool baked, float bakedBrightness, const Camera3D& camera) {
         material.maps[MATERIAL_MAP_SPECULAR].texture = lightmaps[batch.page];
         DrawMesh(batch.mesh, material, MatrixIdentity());
     };
-    for (const auto& batch : batches)
-        if (batch.additiveAmount < 0) drawBatch(batch, 1.f);
+    translucent.clear();
+    const auto viewDirection = Vector3Subtract(camera.target, camera.position);
+    const auto queue = [&](const Batch& batch, float opacity, float rippleSpeed, bool twoSided) {
+        const auto depth = Vector3DotProduct(batch.center, viewDirection);
+        translucent.push_back({&batch, opacity, rippleSpeed, depth, twoSided});
+    };
+    for (const auto& batch : batches) {
+        if (batch.additiveAmount >= 0) continue;
+        const auto opacity = entityOpacity(batch.entity);
+        if (opacity == 1.f) drawBatch(batch, opacity);
+        else queue(batch, opacity, 0.f, false);
+    }
+    for (const auto& entity : entities)
+        if (entity.included && entity.marker)
+            DrawCubeWiresV(renderPoint(*entity.marker), markerDimensions, markerColor);
+    rlDrawRenderBatchActive();
 
     // Test against solid geometry while leaving the depth buffer available for other effects.
     BeginBlendMode(BLEND_ADDITIVE);
     rlDisableDepthMask();
     for (const auto& batch : batches)
-        if (batch.additiveAmount >= 0) drawBatch(batch, batch.additiveAmount / 255.f);
+        if (batch.additiveAmount >= 0)
+            drawBatch(batch, batch.additiveAmount / 255.f * entityOpacity(batch.entity));
     EndBlendMode();
 
-    if (!liquids.empty()) {
-        auto direction = Vector3Subtract(camera.target, camera.position);
-        for (auto& liquid : liquids) liquid.depth = Vector3DotProduct(liquid.center, direction);
-        std::stable_sort(liquids.begin(), liquids.end(), [](const auto& a, const auto& b) { return a.depth > b.depth; });
-        // Preserve render-target alpha so the final window blit does not darken the surface.
-        rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ZERO, RL_ONE,
-                                  RL_FUNC_ADD, RL_FUNC_ADD);
-        BeginBlendMode(BLEND_CUSTOM_SEPARATE);
-        // A single liquid surface can be visible from above and below.
-        rlDisableBackfaceCulling();
-        for (const auto& liquid : liquids) drawBatch(liquid.surface, liquid.opacity, liquid.rippleSpeed);
-        rlEnableBackfaceCulling();
-        EndBlendMode();
+    for (const auto& liquid : liquids)
+        queue(liquid.surface, liquid.opacity * entityOpacity(liquid.surface.entity), liquid.rippleSpeed, true);
+    std::stable_sort(translucent.begin(), translucent.end(), [](const auto& a, const auto& b) {
+        return a.depth > b.depth;
+    });
+    // Preserve viewport alpha while blending ghosted entities and liquid surfaces.
+    rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ZERO, RL_ONE, RL_FUNC_ADD, RL_FUNC_ADD);
+    BeginBlendMode(BLEND_CUSTOM_SEPARATE);
+    for (const auto& item : translucent) {
+        if (item.twoSided) rlDisableBackfaceCulling();
+        drawBatch(*item.surface, item.opacity, item.rippleSpeed);
+        if (item.twoSided) rlEnableBackfaceCulling();
     }
+    for (const auto& entity : entities)
+        if (!entity.included && entity.marker)
+            DrawCubeWiresV(renderPoint(*entity.marker), markerDimensions, Fade(markerColor, excludedOpacity));
+    EndBlendMode();
     rlEnableDepthMask();
 }
 }

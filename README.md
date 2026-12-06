@@ -12,6 +12,8 @@ EvoBuilder is a desktop viewer for GoldSrc BSP version 30 maps and WAD3 textures
 
 Use **Edit** on the Profile Management screen to change a saved profile's name or directory. **Switch Profile** in the viewer's right panel returns to that screen. Profiles are stored in YAML files beside the executable, and the app directory must be writable to save them.
 
+Left-click a collision-relevant entity or its blue marker to select it. Lights, player starts, location labels, and other non-blocking entities have no selection markers. The bottom panel shows the selected entity's type, name, and targetname. Click it again or click world geometry to clear the selection. **Include in Build** and **Exclude in Build** switch between normal and transparent rendering. `func_plat`, `func_train`, `func_door`, and `func_button` start excluded. A `func_illusionary` starts included when more than half its volume overlaps solid space in world hull 3. EvoBuilder uses the brush bounds when the BSP does not provide a usable brush interior. Build choices last until you close EvoBuilder. The BSP is opened read-only.
+
 The viewer reads embedded textures directly from the BSP. For external textures it takes WAD filenames from the worldspawn entity, ignoring original drive letters and directory names. Matching is case-insensitive on both platforms. Unresolved textures appear as a grey checkerboard. The sidebar lists unavailable WADs.
 
 Map surfaces are visible from the front. Water, slime, and lava are visible from both sides and use animated surface ripples and transparency. Liquid brushes with a texture render amount use the map's authored opacity.

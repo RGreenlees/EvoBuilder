@@ -300,6 +300,8 @@ void viewer() {
     bool brightnessSaveFailed = false;
     Camera camera, home;
     std::unique_ptr<evo::Scene> scene;
+    int selectedEntity = evo::noEntity;
+    std::map<fs::path, std::map<int, bool>> buildChoices;
     std::string error, failedFile;
     std::size_t faces = 0, missingTextures = 0;
     std::vector<std::string> missingWads;
@@ -337,6 +339,10 @@ void viewer() {
         try {
             const auto& modDirectory = profile->modDirectory;
             auto map = evo::loadMap(maps[index], modDirectory, modDirectory.parent_path() / "valve");
+            if (const auto choices = buildChoices.find(maps[index]); choices != buildChoices.end()) {
+                for (auto [id, included] : choices->second)
+                    if (id < int(map.entities.size())) map.entities[id].included = included;
+            }
             auto next = std::make_unique<evo::Scene>();
             next->upload(map);
             home.setHome(map);
@@ -346,6 +352,7 @@ void viewer() {
             missingWads = std::move(map.missingWads);
             scene = std::move(next);
             selected = index;
+            selectedEntity = evo::noEntity;
             error.clear();
             updateHull();
         } catch (const std::exception& e) {
@@ -358,6 +365,10 @@ void viewer() {
     while (!WindowShouldClose()) {
         int w = GetScreenWidth(), h = GetScreenHeight();
         int viewWidth = std::max(1, w - 2 * sidebar);
+        constexpr int selectionHeight = 125;
+        const Rectangle viewport{float(sidebar), 0, float(viewWidth), float(h)};
+        const Rectangle selectionPanel{viewport.x, float(h - selectionHeight), viewport.width, selectionHeight};
+        const Rectangle buildToggle{selectionPanel.x + 14, selectionPanel.y + 80, 156, 34};
         const Rectangle selector{16, 158, sidebar - 32, 36};
         const Rectangle switchProfile{float(w - sidebar + 16), 16, sidebar - 32, 36};
         const Rectangle bakedButton{16, 254, 110, 36}, brightButton{130, 254, 114, 36};
@@ -374,6 +385,7 @@ void viewer() {
             persistBrightness();
             const auto previous = profile->file;
             scene.reset();
+            selectedEntity = evo::noEntity;
             if (target.id) UnloadRenderTexture(target);
             target = {};
             profile = chooseProfile(directory, previous);
@@ -440,6 +452,21 @@ void viewer() {
                 flying = false;
             } else camera.move();
         }
+        if (click && !flying && scene && hover(viewport)) {
+            if (selectedEntity != evo::noEntity && hover(selectionPanel)) {
+                if (hover(buildToggle)) {
+                    const bool include = !scene->entity(selectedEntity).included;
+                    buildChoices[maps[selected]][selectedEntity] = include;
+                    scene->setIncluded(selectedEntity, include);
+                }
+            } else {
+                auto mouse = GetMousePosition();
+                mouse.x -= viewport.x;
+                const auto ray = GetScreenToWorldRayEx(mouse, camera.view(), viewWidth, h);
+                const int picked = scene->pick(ray);
+                selectedEntity = picked == selectedEntity ? evo::noEntity : picked;
+            }
+        }
         if (scene && IsKeyPressed(KEY_R)) camera = home;
 
         if (scene && w > 2 * sidebar && h > 0) {
@@ -453,6 +480,7 @@ void viewer() {
             BeginMode3D(view);
             scene->draw(baked, profile->brightness / 100.f, view);
             scene->drawHull();
+            if (selectedEntity != evo::noEntity) scene->drawSelection(selectedEntity);
             EndMode3D();
             EndTextureMode();
         }
@@ -473,6 +501,17 @@ void viewer() {
             DrawRectangle(sidebar, 0, viewWidth, 64, surface);
             clipped("Could not open " + failedFile, sidebar + 16, 9, viewWidth - 32, 17, warning);
             clipped(error, sidebar + 16, 34, viewWidth - 32, 16, text);
+        }
+        if (selectedEntity != evo::noEntity) {
+            const auto& entity = scene->entity(selectedEntity);
+            const int x = int(selectionPanel.x) + 14, y = int(selectionPanel.y);
+            DrawRectangleRec(selectionPanel, panel);
+            DrawLine(int(selectionPanel.x), y, int(selectionPanel.x + selectionPanel.width), y, line);
+            clipped("Type: " + (entity.type.empty() ? "None" : entity.type), x, y + 10, viewWidth - 28, 17, text);
+            clipped("Name: " + (entity.name.empty() ? "None" : entity.name), x, y + 34, viewWidth - 28, 16, text);
+            clipped("Targetname: " + (entity.targetName.empty() ? "none" : entity.targetName),
+                    x, y + 55, viewWidth - 28, 16, text);
+            button(buildToggle, entity.included ? "Exclude in Build" : "Include in Build");
         }
         DrawRectangle(0, 0, sidebar, h, panel);
         DrawLine(sidebar - 1, 0, sidebar - 1, h, line);

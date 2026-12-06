@@ -14,18 +14,26 @@ public:
     Scene& operator=(const Scene&) = delete;
     void upload(const Map& map);
     void draw(bool baked, float bakedBrightness, const Camera3D& camera);
+    int pick(Ray ray) const;
+    const MapEntity& entity(int id) const { return entities[id]; }
+    void setIncluded(int id, bool included) { entities[id].included = included; }
+    void drawSelection(int id) const;
     void setHull(const std::vector<Vec3>& triangles);
     void drawHull();
 
 private:
-    struct Batch { Mesh mesh; int texture, page, additiveAmount; float scrollRate; };
-    struct LiquidBatch { Batch surface; Vector3 center; float opacity, rippleSpeed, depth; };
+    struct Batch { Mesh mesh; int texture, page, additiveAmount, entity; float scrollRate; Vector3 center{}; };
+    struct LiquidBatch { Batch surface; float opacity, rippleSpeed; };
+    struct TranslucentBatch { const Batch* surface; float opacity, rippleSpeed, depth; bool twoSided; };
+    float entityOpacity(int id) const;
     Material material{};
     Material hullMaterial{};
     Mesh hullMesh{};
     std::vector<Texture2D> textures, lightmaps;
     std::vector<Batch> batches;
     std::vector<LiquidBatch> liquids;
+    std::vector<TranslucentBatch> translucent;
+    std::vector<MapEntity> entities;
     int lightingLocation = -1;
     int brightnessLocation = -1;
     int opacityLocation = -1;

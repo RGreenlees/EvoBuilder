@@ -28,12 +28,20 @@ struct Spawn {
 };
 
 // An additive amount of -1 selects the opaque pass. Scroll rate is in texture repeats per second.
-using SurfaceBatch = std::tuple<int, int, int, float>;  // Texture, lightmap, additive amount, scroll rate.
+inline constexpr int noEntity = -1;  // World geometry has no selectable owner.
+using SurfaceBatch = std::tuple<int, int, int, float, int>;  // Texture, lightmap, additive amount, scroll rate, owner.
 
 struct LiquidFace {
-    int texture, lightmap;
+    int texture, lightmap, entity;
     float opacity, rippleSpeed;
     std::vector<Vertex> vertices;
+};
+
+struct MapEntity {
+    std::string type, name, targetName;
+    Vec3 mins{}, maxs{};
+    std::optional<Vec3> marker;
+    bool included = true;
 };
 
 struct Map {
@@ -41,6 +49,7 @@ struct Map {
     std::vector<Pixels> lightmaps;
     std::map<SurfaceBatch, std::vector<Vertex>> batches;
     std::vector<LiquidFace> liquids;
+    std::vector<MapEntity> entities;
     std::vector<std::string> missingWads;
     std::size_t missingTextures = 0, faces = 0;
     std::optional<Spawn> spawn;
