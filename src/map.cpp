@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -336,6 +337,83 @@ float project(const Vec3& point, View info, int axis) {
     return v;
 }
 
+std::pair<std::size_t, std::size_t> modelFaces(View model, View faces) {
+    const std::size_t first = model.u32(56), count = model.u32(60), total = faces.size / 20;
+    require(first <= total && count <= total - first, "Invalid brush model face range.");
+    return {first, count};
+}
+
+Vec3 facePoint(const std::array<View, 15>& lumps, View face, int corner) {
+    const auto index = lumps[13].record(std::size_t(face.u32(4)) + corner, 4).i32(0);
+    const auto edge = lumps[12].record(index < 0 ? -std::int64_t(index) : index, 4);
+    return lumps[3].record(edge.u16(index < 0 ? 2 : 0), 12).xyz(0);
+}
+
+struct BrushSections {
+    struct Bounds {
+        Vec3 mins, maxs;
+        void expand(Vec3 point) {
+            for (int a = 0; a < 3; ++a) {
+                mins[a] = std::min(mins[a], point[a]);
+                maxs[a] = std::max(maxs[a], point[a]);
+            }
+        }
+    };
+    std::vector<Bounds> bounds;
+    std::vector<int> faceSections;
+};
+
+BrushSections connectedBrushSections(const std::array<View, 15>& lumps, View model) {
+    const auto [first, count] = modelFaces(model, lumps[7]);
+    std::vector<std::size_t> parent(count);
+    std::iota(parent.begin(), parent.end(), 0);
+    const auto root = [&](std::size_t i) {
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
+    };
+    std::map<std::pair<Vec3, Vec3>, std::size_t> edges;
+    std::vector<BrushSections::Bounds> faceBounds;
+    faceBounds.reserve(count);
+    // Triangles from one BSP face already share edges. Join faces across
+    // their original edges before texture or lightmap batching.
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto face = lumps[7].record(first + i, 20);
+        const int corners = face.u16(8);
+        require(corners >= 3, "BSP face has too few edges.");
+        auto previous = facePoint(lumps, face, corners - 1);
+        BrushSections::Bounds bounds{previous, previous};
+        for (int j = 0; j < corners; ++j) {
+            const auto point = facePoint(lumps, face, j);
+            if (previous != point) {
+                const auto [edge, inserted] = edges.try_emplace(std::minmax(previous, point), i);
+                if (!inserted) parent[root(i)] = root(edge->second);
+            }
+            bounds.expand(point);
+            previous = point;
+        }
+        faceBounds.push_back(bounds);
+    }
+
+    BrushSections result;
+    result.faceSections.reserve(count);
+    std::vector<int> sections(count, -1);
+    for (std::size_t i = 0; i < count; ++i) {
+        auto& section = sections[root(i)];
+        if (section < 0) {
+            section = int(result.bounds.size());
+            result.bounds.push_back(faceBounds[i]);
+        } else {
+            result.bounds[section].expand(faceBounds[i].mins);
+            result.bounds[section].expand(faceBounds[i].maxs);
+        }
+        result.faceSections.push_back(section);
+    }
+    return result;
+}
+
 struct Geometry {
     const std::array<View, 15>& lumps;
     const std::vector<TextureRef>& textures;
@@ -362,9 +440,7 @@ struct Geometry {
         std::vector<Vertex> polygon;
         std::array<float, 2> mins{1e9f, 1e9f}, maxs{-1e9f, -1e9f};
         for (int i = 0; i < count; ++i) {
-            auto index = lumps[13].record(std::size_t(f.u32(4)) + i, 4).i32(0);
-            auto edge = lumps[12].record(index < 0 ? -std::int64_t(index) : index, 4);
-            auto point = lumps[3].record(edge.u16(index < 0 ? 2 : 0), 12).xyz(0);
+            auto point = facePoint(lumps, f, i);
             Vertex v{};
             for (int a = 0; a < 2; ++a) {
                 float coord = project(point, info, a);
@@ -420,17 +496,17 @@ struct Geometry {
         }();
         for (int j = 1; j + 1 < count; ++j)
             batch.insert(batch.end(), {polygon[0], polygon[j], polygon[j+1]});
+        if (entity != noEntity) map.entities[entity].marker.reset();
         ++map.faces;
     }
 
     void model(std::size_t index, Vec3 origin, int additiveAmount = -1, float conveyorSpeed = 0.f,
-               Liquid brushLiquid = Liquid::none, int brushOpacity = -1, int entity = noEntity) {
-        auto m = lumps[14].record(index, 64);
-        std::size_t first = m.u32(56), count = m.u32(60), total = lumps[7].size / 20;
-        require(first <= total && count <= total - first, "Invalid brush model face range.");
+               Liquid brushLiquid = Liquid::none, int brushOpacity = -1, int entity = noEntity,
+               const std::vector<int>& faceSections = {}) {
+        const auto [first, count] = modelFaces(lumps[14].record(index, 64), lumps[7]);
         for (std::size_t i = 0; i < count; ++i)
             face(lumps[7].record(first + i, 20), origin, additiveAmount, conveyorSpeed,
-                 brushLiquid, brushOpacity, entity);
+                 brushLiquid, brushOpacity, faceSections.empty() ? entity : entity + faceSections[i]);
     }
 };
 
@@ -690,12 +766,19 @@ void visitSolidVolumes(const std::vector<ClipPlane>& planes, const std::vector<C
 }
 
 bool mostlyInsideHull3(const ClipTree& tree, const std::vector<ClipNode>& modelNodes,
-                       View world, View brush, const MapEntity& entity, Vec3 origin) {
+                       View world, View brush, const MapEntity& entity, Vec3 origin, bool compiledBounds) {
     constexpr int playerHull = 3;
     const int root = world.i32(36 + 4 * playerHull);
     if (root != solidContents && (root < 0 || std::size_t(root) >= tree.nodes.size())) return false;
     Point mins{entity.mins[0], entity.mins[1], entity.mins[2]};
     Point maxs{entity.maxs[0], entity.maxs[1], entity.maxs[2]};
+    if (!compiledBounds) {
+        // Single-sided sections still need a measurable volume at their plane.
+        for (int a = 0; a < 3; ++a) if (mins[a] == maxs[a]) {
+            mins[a] -= 1.0 / 1024;
+            maxs[a] += 1.0 / 1024;
+        }
+    }
     double total = 0, covered = 0;
     int clipVisits = 0;
     const auto measure = [&](const ConvexVolume& piece) {
@@ -711,9 +794,11 @@ bool mostlyInsideHull3(const ClipTree& tree, const std::vector<ClipNode>& modelN
     }
     if (total <= volumeEpsilon) {
         // When no brush interior is available, use the bounds minus the compiler's border.
-        for (int a = 0; a < 3; ++a) if (maxs[a] - mins[a] > 2.0) {
-            mins[a] += 1.0;
-            maxs[a] -= 1.0;
+        if (compiledBounds) {
+            for (int a = 0; a < 3; ++a) if (maxs[a] - mins[a] > 2.0) {
+                mins[a] += 1.0;
+                maxs[a] -= 1.0;
+            }
         }
         total = covered = 0;
         measure(boxVolume(mins, maxs));
@@ -908,42 +993,54 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
         const bool hasBrush = index > 0 && index < lumps[14].size / 64;
         if (!hasBrush && !canBlockAsPointEntity(kind)) continue;
         const int id = int(map.entities.size());
-        auto& entity = map.entities.emplace_back(MapEntity{type, field(e, "name"), field(e, "targetname")});
+        MapEntity entity{type, field(e, "name"), field(e, "targetname")};
         entity.included = includedByDefault(kind);
         if (!hasBrush) {
             entity.mins = entity.maxs = origin;
             entity.marker = origin;
+            map.entities.push_back(std::move(entity));
             continue;
         }
 
         const auto brushModel = lumps[14].record(index, 64);
-        entity.mins = brushModel.xyz(0);
-        entity.maxs = brushModel.xyz(12);
-        Vec3 center{};
-        for (int a = 0; a < 3; ++a) {
-            entity.mins[a] += origin[a];
-            entity.maxs[a] += origin[a];
-            center[a] = entity.mins[a] * 0.5f + entity.maxs[a] * 0.5f;
-        }
-        if (kind == "func_illusionary") {
-            if (!playerClip) {
-                playerClip.emplace();
-                try {
-                    *playerClip = readClipTree(lumps);
-                } catch (const std::runtime_error&) {
-                    // Rendering still works if the collision lumps are unavailable.
-                }
-                try {
-                    modelNodes = readModelNodes(lumps, playerClip->planes.size());
-                } catch (const std::runtime_error&) {
-                    // Bounds are still available for the overlap check.
-                }
+        const bool illusionary = kind == "func_illusionary";
+        const auto sections = illusionary ? connectedBrushSections(lumps, brushModel) : BrushSections{};
+        if (illusionary && !playerClip) {
+            playerClip.emplace();
+            try {
+                *playerClip = readClipTree(lumps);
+            } catch (const std::runtime_error&) {
+                // Rendering still works if the collision lumps are unavailable.
             }
             try {
-                entity.included = mostlyInsideHull3(*playerClip, modelNodes, model, brushModel, entity, origin);
+                modelNodes = readModelNodes(lumps, playerClip->planes.size());
             } catch (const std::runtime_error&) {
-                // An invalid overlap tree leaves the normal excluded default in place.
+                // Bounds are still available for the overlap check.
             }
+        }
+        const auto addSection = [&](BrushSections::Bounds bounds, bool compiledBounds) {
+            auto section = entity;
+            Vec3 center{};
+            for (int a = 0; a < 3; ++a) {
+                section.mins[a] = bounds.mins[a] + origin[a];
+                section.maxs[a] = bounds.maxs[a] + origin[a];
+                center[a] = section.mins[a] * 0.5f + section.maxs[a] * 0.5f;
+            }
+            if (illusionary) {
+                try {
+                    section.included = mostlyInsideHull3(*playerClip, modelNodes, model, brushModel,
+                                                        section, origin, compiledBounds);
+                } catch (const std::runtime_error&) {
+                    // An invalid overlap tree leaves the normal excluded default in place.
+                }
+            }
+            section.marker = center;
+            map.entities.push_back(std::move(section));
+        };
+        if (sections.bounds.size() > 1) {
+            for (const auto& bounds : sections.bounds) addSection(bounds, false);
+        } else {
+            addSection({brushModel.xyz(0), brushModel.xyz(12)}, true);
         }
         const auto mode = field(e, "rendermode"), amount = field(e, "renderamt");
         int additiveAmount = -1;
@@ -952,8 +1049,7 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
             if (!amount.empty()) std::istringstream(amount) >> value;
             additiveAmount = std::clamp(value, 0, 255);
         }
-        const auto facesBefore = map.faces;
-        const bool invisibleIllusionary = kind == "func_illusionary" && mode != "0" && amount == "0";
+        const bool invisibleIllusionary = illusionary && mode != "0" && amount == "0";
         if (!invisibleIllusionary && additiveAmount != 0) {
             float speed = 0.f;
             if (kind == "func_conveyor") {
@@ -970,9 +1066,8 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
                 int value = 0;
                 if (std::istringstream(amount) >> value) opacity = std::clamp(value, 0, 255);
             }
-            geometry.model(index, origin, additiveAmount, speed, brushLiquid, opacity, id);
+            geometry.model(index, origin, additiveAmount, speed, brushLiquid, opacity, id, sections.faceSections);
         }
-        if (map.faces == facesBefore) entity.marker = center;
     }
     // Separate co-located markers so each can be picked individually.
     std::set<Vec3> markerPositions;
