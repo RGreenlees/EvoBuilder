@@ -1,6 +1,5 @@
 #include "profile_editor.hpp"
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -54,11 +53,6 @@ std::string number(float value) {
     return out.str();
 }
 std::string number(int value) { return std::to_string(value); }
-std::string colorHex(ProfileColor c) {
-    char buffer[8];
-    std::snprintf(buffer, sizeof(buffer), "#%02X%02X%02X", unsigned(c[0]), unsigned(c[1]), unsigned(c[2]));
-    return buffer;
-}
 template<class T> bool parseNumber(const std::string& value, T& target) {
     std::istringstream stream(value);
     T parsed;
@@ -71,6 +65,94 @@ struct Input {
     std::string title, value, error;
     std::function<bool(const std::string&)> store;
     bool replace = true;
+};
+
+struct ColorPicker {
+    enum class Drag { none, shade, hue };
+    ProfileColor* target = nullptr;
+    Vector3 hsv{};
+    Color current{};
+    Drag drag = Drag::none;
+
+    void open(ProfileColor& color) {
+        target = &color;
+        current = {color[0], color[1], color[2], 255};
+        hsv = ColorToHSV(current);
+        drag = Drag::none;
+    }
+
+    void draw(Font font, int width, int height, bool click) {
+        const Rectangle box{(width - 454) / 2.f, (height - 439) / 2.f, 454, 439};
+        const Rectangle shade{box.x + 18, box.y + 72, 278, 230};
+        const Rectangle hue{shade.x + shade.width + 11, shade.y, 22, shade.height};
+        const Rectangle previous{hue.x + hue.width + 17, shade.y + 31, 90, 44};
+        const Rectangle preview{previous.x, shade.y + 114, previous.width, previous.height};
+        constexpr Color presets[]{ {240, 82, 82, 255}, {255, 151, 55, 255}, {248, 214, 64, 255},
+                                   {85, 201, 110, 255}, {64, 206, 206, 255}, {77, 147, 248, 255},
+                                   {166, 109, 244, 255}, {242, 118, 175, 255} };
+
+        if (click || !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) drag = Drag::none;
+        if (click && over(shade)) drag = Drag::shade;
+        if (click && over(hue)) drag = Drag::hue;
+        const auto mouse = GetMousePosition();
+        if (drag == Drag::shade) {
+            hsv.y = std::clamp((mouse.x - shade.x) / shade.width, 0.f, 1.f);
+            hsv.z = 1.f - std::clamp((mouse.y - shade.y) / shade.height, 0.f, 1.f);
+        } else if (drag == Drag::hue) {
+            hsv.x = 360.f * std::clamp((mouse.y - hue.y) / hue.height, 0.f, 1.f);
+        }
+        if (drag != Drag::none) current = ColorFromHSV(hsv.x, hsv.y, hsv.z);
+
+        DrawRectangle(0, 0, width, height, {0, 0, 0, 168});
+        DrawRectangleRec(box, panel);
+        DrawRectangleLinesEx(box, 1, border);
+        label(font, {box.x + 10, box.y + 8, 420, 34}, "Choose colour", text, 22);
+        label(font, {shade.x - 7, shade.y - 26, shade.width, 24}, "Saturation and brightness", muted, 14);
+        label(font, {hue.x - 7, hue.y - 26, 52, 24}, "Hue", muted, 14);
+        label(font, {shade.x - 7, shade.y + shade.height + 6, shade.width, 23}, "Preset colours", muted, 14);
+        for (int i = 0; i < int(std::size(presets)); ++i) {
+            Rectangle swatch{shade.x + i * 38, shade.y + shade.height + 32, 30, 27};
+            if (click && over(swatch)) {
+                current = presets[i];
+                hsv = ColorToHSV(current);
+            }
+            DrawRectangleRec(swatch, presets[i]);
+            DrawRectangleLinesEx(swatch, 1, over(swatch) ? WHITE : border);
+        }
+
+        const Color hueColor = ColorFromHSV(hsv.x, 1, 1);
+        DrawRectangleGradientEx(shade, WHITE, WHITE, hueColor, hueColor);
+        DrawRectangleGradientEx(shade, BLANK, BLACK, BLANK, BLACK);
+        DrawRectangleLinesEx(shade, 1, border);
+        const int sx = int(shade.x + hsv.y * shade.width), sy = int(shade.y + (1.f - hsv.z) * shade.height);
+        DrawCircleLines(sx, sy, 6, BLACK);
+        DrawCircleLines(sx, sy, 5, WHITE);
+        for (int i = 0; i < 6; ++i) {
+            const float top = hue.y + i * hue.height / 6;
+            const float bottom = hue.y + (i + 1) * hue.height / 6;
+            const auto from = ColorFromHSV(i * 60.f, 1, 1), to = ColorFromHSV((i + 1) * 60.f, 1, 1);
+            DrawRectangleGradientEx({hue.x, top, hue.width, bottom - top}, from, to, from, to);
+        }
+        const float hy = hue.y + hsv.x * hue.height / 360.f;
+        DrawRectangleLinesEx({hue.x - 2, hy - 3, hue.width + 4, 6}, 1, BLACK);
+        DrawRectangleLinesEx({hue.x - 3, hy - 4, hue.width + 6, 8}, 1, WHITE);
+
+        const Color original{(*target)[0], (*target)[1], (*target)[2], 255};
+        label(font, {previous.x - 7, previous.y - 25, 97, 23}, "Current", muted, 14);
+        label(font, {preview.x - 7, preview.y - 25, 97, 23}, "Preview", muted, 14);
+        DrawRectangleRec(previous, original);
+        DrawRectangleRec(preview, current);
+        DrawRectangleLinesEx(previous, 1, border);
+        DrawRectangleLinesEx(preview, 1, border);
+
+        const bool cancel = button(font, {box.x + 229, box.y + 385, 96, 34}, "Cancel", click);
+        const bool apply = button(font, {box.x + 335, box.y + 385, 101, 34}, "Apply", click);
+        if (cancel || IsKeyPressed(KEY_ESCAPE)) target = nullptr;
+        else if (apply || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
+            *target = {current.r, current.g, current.b};
+            target = nullptr;
+        }
+    }
 };
 
 struct Dropdown {
@@ -161,6 +243,7 @@ struct Fields {
     bool click;
     Input& input;
     Dropdown& dropdown;
+    ColorPicker& picker;
     float*& draggingCost;
     bool locked = false;
 
@@ -176,13 +259,12 @@ struct Fields {
         label(font, {row.x, row.y, split - 4, row.height}, title, muted, 14);
         return {row.x + split, row.y, row.width - split, row.height};
     }
-    bool row(const std::string& title, const std::string& value, bool editable = true, const ProfileColor* rgb = nullptr) {
+    bool row(const std::string& title, const std::string& value, bool editable = true) {
         const auto cell = field(title);
         if (!cell.width) return false;
         bool pressed = false;
         if (editable && !locked) pressed = button(font, cell, value, click);
         else label(font, cell, value, text);
-        if (rgb) DrawRectangle(int(cell.x + cell.width - 30), int(cell.y + 6), 19, 19, {(*rgb)[0], (*rgb)[1], (*rgb)[2], 255});
         return pressed;
     }
     bool toggle(const std::string& title, bool value) {
@@ -256,16 +338,12 @@ struct Fields {
             input = {title, formatted, {}, [&value](const auto& s) { return parseNumber(s, value); }};
     }
     void colorField(ProfileColor& color) {
-        const auto hex = colorHex(color);
-        if (row("Color (RGB)", hex, true, &color))
-            input = {"Color (#RRGGBB)", hex, {}, [&color](const std::string& s) {
-                const auto begin = s.data() + (!s.empty() && s[0] == '#'), end = s.data() + s.size();
-                unsigned v = 0;
-                auto parsed = std::from_chars(begin, end, v, 16);
-                if (end - begin != 6 || parsed.ec != std::errc{} || parsed.ptr != end) return false;
-                color = {static_cast<unsigned char>(v >> 16), static_cast<unsigned char>(v >> 8), static_cast<unsigned char>(v)};
-                return true;
-            }};
+        const auto cell = field("Colour");
+        if (!cell.width) return;
+        if (!locked && button(font, cell, "Choose colour...", click)) picker.open(color);
+        const Rectangle swatch{locked ? cell.x + 7 : cell.x + cell.width - 49, cell.y + 6, 36, 19};
+        DrawRectangleRec(swatch, {color[0], color[1], color[2], 255});
+        DrawRectangleLinesEx(swatch, 1, border);
     }
     template<class T> void names(T& entry) {
         stringField("Name", entry.name);
@@ -468,6 +546,7 @@ void editNavigationProfile(Profile& draft, Font font) {
     int index = 0, listScroll = 0, fieldScroll = 0, fieldCount = 0;
     Input input;
     Dropdown dropdown;
+    ColorPicker picker;
     float* draggingCost = nullptr;
     std::string error;
     while (!WindowShouldClose()) {
@@ -478,7 +557,8 @@ void editNavigationProfile(Profile& draft, Font font) {
         const Rectangle list{x + 15, y + 124, col, height - 255};
         const Rectangle details{x + 31 + col, list.y, width - col - 48, height - 206};
         const bool editingText = bool(input.store), choosing = bool(dropdown.select);
-        const bool modal = editingText || choosing;
+        const bool pickingColor = picker.target != nullptr;
+        const bool modal = editingText || choosing || pickingColor;
         const bool pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT), click = pressed && !modal;
         if (modal || pressed || !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) draggingCost = nullptr;
         if (!modal && IsKeyPressed(KEY_ESCAPE)) return;
@@ -539,7 +619,7 @@ void editNavigationProfile(Profile& draft, Font font) {
                 }
             }
         }
-        Fields fields{font, details, fieldScroll, 0, click, input, dropdown, draggingCost};
+        Fields fields{font, details, fieldScroll, 0, click, input, dropdown, picker, draggingCost};
         if (!names.empty()) properties(fields, p, tab, index);
         fieldCount = fields.rows;
         if (fieldCount > visibleFields) {
@@ -555,6 +635,7 @@ void editNavigationProfile(Profile& draft, Font font) {
         }
         if (editingText) drawInput(font, input, w, h, pressed);
         if (dropdown.select) dropdown.draw(font, h, pressed && choosing);
+        if (picker.target) picker.draw(font, w, h, pressed && pickingColor);
         EndDrawing();
         if (done) return;
     }
