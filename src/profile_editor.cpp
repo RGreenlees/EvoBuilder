@@ -302,6 +302,7 @@ void properties(Fields& fields, NavigationProfile& p, Tab tab, int index) {
         fields.row("Connection ID", std::to_string(c.id), false);
         fields.pick("Area", p.areas, &AreaDefinition::id, c.area);
         fields.pick("Movement flag", p.flags, &FlagDefinition::mask, c.flags);
+        c.allowBidirectional = fields.toggle("Allow Bidirectional Links", c.allowBidirectional);
         break;
     }
     case Tab::Meshes: {
@@ -325,7 +326,8 @@ void properties(Fields& fields, NavigationProfile& p, Tab tab, int index) {
             else a.flags &= ~flag.mask;
         }
         fields.heading("Area costs");
-        for (const auto& area : p.areas) fields.costSlider(area.name, a.costs[area.id]);
+        for (const auto& area : p.areas)
+            if (area.id != unwalkableAreaId) fields.costSlider(area.name, a.costs[area.id]);
         break;
     }
     case Tab::Hints: {

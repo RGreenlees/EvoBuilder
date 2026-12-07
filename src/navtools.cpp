@@ -95,7 +95,11 @@ size_t editCount(Navigation& nav, const NavigationProfile& p, bool hints) {
 }
 }
 
-void NavTools::reset() { *this = NavTools{}; }
+void NavTools::reset() {
+    const bool preference = preferBidirectional;
+    *this = NavTools{};
+    preferBidirectional = preference;
+}
 
 void NavTools::select(NavTool next) {
     if (tool == next) return;
@@ -264,7 +268,8 @@ void NavTools::click(const Vec3& hit, bool shift, Navigation& nav, const Navigat
         else if (connection < int(p.connections.size())) {
             if (linkStart) {
                 const auto& type = p.connections[connection];
-                nav.addLink(index,{*linkStart,hit,8,static_cast<unsigned char>(type.area),type.flags,bidirectional});
+                nav.addLink(index,{*linkStart,hit,8,static_cast<unsigned char>(type.area),type.flags,
+                                   type.allowBidirectional && preferBidirectional});
                 linkStart.reset();
             } else linkStart = hit;
         }
@@ -321,6 +326,20 @@ struct Controls {
         }
         DrawTextEx(font,value.c_str(),{r.x+(checkbox ? 23.f : 7.f),r.y+3},15,.4f,enabled ? ink : muted);
         return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    }
+    bool toggle(const char* label, bool selected, bool enabled) {
+        const auto r = next(23);
+        const bool hover = enabled && active(r);
+        if (hover) {
+            DrawRectangleRec(r, divider);
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) selected = !selected;
+        }
+        const Color color = enabled ? accent : muted;
+        const int x = int(r.x) + 10, y = int(r.y) + 11;
+        DrawCircleLines(x, y, 6, color);
+        if (selected) DrawCircle(x, y, 3, color);
+        DrawTextEx(font,label,{r.x + 23,r.y + 3},15,.4f,enabled ? ink : muted);
+        return selected;
     }
     void slider(const char* name, float& value, float lo, float hi) {
         auto r=next(36);
@@ -386,11 +405,12 @@ void NavTools::panel(Rectangle bounds, Font font, Navigation& nav, const Navigat
             }
         }
     } else if (tool == NavTool::Links) {
-        if (ui.row("One Way",!bidirectional)) bidirectional = false;
-        if (ui.row("Bidirectional",bidirectional)) bidirectional = true;
-        ui.y += 5;
         for (int i=0;i<int(p.connections.size());++i)
             if (ui.row(p.connections[i].name,connection==i)) connection=i;
+        ui.y += 5;
+        const bool allowed = connection < int(p.connections.size()) && p.connections[connection].allowBidirectional;
+        const bool selected = ui.toggle("Bidirectional", allowed && preferBidirectional, allowed);
+        if (allowed) preferBidirectional = selected;
         if (auto* cache = nav.cache(index))
             ui.text("Connections   "+std::to_string(cache->getActiveOffMeshCount())+" / "+std::to_string(cache->getOffMeshCount()));
         else ui.text("Build or load a mesh to add links.");

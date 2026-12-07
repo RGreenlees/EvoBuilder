@@ -20,6 +20,7 @@
 namespace evo {
 namespace {
 namespace fs = std::filesystem;
+constexpr int fallConnectionId = 4;
 
 std::string lower(std::string value) {
     for (char& c : value)
@@ -209,6 +210,7 @@ YAML::Node encodeNavigation(const NavigationProfile& nav) {
         item["name"] = c.name;
         item["area"] = c.area;
         item["flags"] = c.flags;
+        item["allow_bidirectional"] = c.allowBidirectional;
         yaml["connections"].push_back(item);
     }
     for (const auto& m : nav.meshes) {
@@ -272,9 +274,12 @@ NavigationProfile decodeNavigation(const YAML::Node& yaml) {
     for (const auto& n : yaml["areas"])
         nav.areas.push_back({n["id"].as<int>(), n["name"].as<std::string>(), n["technical_name"].as<std::string>(),
                              readMovementFlag(n["flags"]), decodeColor(n["color"])});
-    for (const auto& n : yaml["connections"])
-        nav.connections.push_back({n["id"].as<int>(), n["name"].as<std::string>(),
-                                   n["area"].as<int>(), readMovementFlag(n["flags"])});
+    for (const auto& n : yaml["connections"]) {
+        const int id = n["id"].as<int>();
+        nav.connections.push_back({id, n["name"].as<std::string>(),
+                                   n["area"].as<int>(), readMovementFlag(n["flags"]),
+                                   id != fallConnectionId && n["allow_bidirectional"].as<bool>(true)});
+    }
     for (const auto& n : yaml["meshes"])
         nav.meshes.push_back({n["name"].as<std::string>(), n["technical_name"].as<std::string>(),
                               n["radius"].as<float>(), n["standing_height"].as<float>(), n["crouching_height"].as<float>(),
@@ -323,13 +328,13 @@ NavigationProfile defaultNavigationProfile() {
         {64, "Teleport", "NAV_FLAG_TELEPORT", {255, 255, 255}, true}
     };
     p.areas = {
-        {60, "Unwalkable", "NAV_AREA_UNWALKABLE", 1u << 31, {10, 10, 10}},
+        {unwalkableAreaId, "Unwalkable", "NAV_AREA_UNWALKABLE", disabledMovementFlag, {10, 10, 10}},
         {1, "Walk", "NAV_AREA_WALK", 1, {0, 192, 255}}, {2, "Crouch", "NAV_AREA_CROUCH", 2, {9, 130, 150}},
         {3, "Obstructed", "NAV_AREA_OBSTRUCTED", 4, {255, 64, 64}}, {4, "Hazard", "NAV_AREA_HAZARD", 1, {192, 32, 32}},
         {5, "Teleport", "NAV_AREA_TELEPORT", 64, {255, 255, 255}}
     };
     p.connections = {{0, "Walk", 1, 1}, {1, "Crouch", 2, 2}, {2, "Jump", 1, 4}, {3, "Ladder", 1, 8},
-                     {4, "Fall", 1, 16}, {5, "Platform", 1, 32}, {6, "Teleport", 5, 64}};
+                     {fallConnectionId, "Fall", 1, 16, false}, {5, "Platform", 1, 32}, {6, "Teleport", 5, 64}};
     p.meshes.emplace_back();
     auto& player = p.agents.emplace_back();
     player.costs[2] = player.costs[3] = 2;

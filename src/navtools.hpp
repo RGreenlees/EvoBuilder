@@ -27,7 +27,7 @@ private:
     Mode mode = Mode::Path;
     int crossings = DT_STRAIGHTPATH_AREA_CROSSINGS, agent = 0;
     int currentMesh = -1, connection = 0, area = 4;
-    bool bidirectional = true, reachable = true, randomAround = false, dirty = true;
+    bool preferBidirectional = true, reachable = true, randomAround = false, dirty = true;
     float height = 6, descent = 1, offset = 0, scroll = 0, contentHeight = 0;
     uint32_t hintTypes = 0;
     std::vector<Vec3> points, hull, randomPoints;

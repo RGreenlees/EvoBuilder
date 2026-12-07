@@ -10,6 +10,7 @@
 namespace evo {
 inline constexpr int defaultBrightness = 50;
 inline constexpr std::uint32_t disabledMovementFlag = 1u << 31;
+inline constexpr int unwalkableAreaId = 60;
 
 using ProfileColor = std::array<unsigned char, 3>;
 
@@ -30,6 +31,7 @@ struct ConnectionDefinition {
     std::string name;
     int area;
     std::uint32_t flags;
+    bool allowBidirectional = true;
 };
 struct MeshType {
     std::string name = "Nav Mesh", technicalName = "NAV_MESH_NEW";
