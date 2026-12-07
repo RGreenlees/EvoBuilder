@@ -141,8 +141,12 @@ std::vector<std::string> wadNames(const Entity& world) {
 }
 
 struct Wad {
+    struct Entry {
+        std::size_t offset, size;
+    };
     Bytes bytes;
-    std::unordered_map<std::string, View> entries;
+    // Relative offsets stay valid when a WAD is copied or moved.
+    std::unordered_map<std::string, Entry> entries;
 };
 
 Wad openWad(const fs::path& path) {
@@ -156,7 +160,9 @@ Wad openWad(const fs::path& path) {
     for (std::size_t i = 0; i < count; ++i) {
         auto e = dir.record(i, 32);
         if (e.byte(12) == 0x43 && e.byte(13) == 0) {
-            wad.entries.emplace(lower(e.name(16, 16)), file.slice(e.u32(0), e.u32(4)));
+            const Wad::Entry entry{e.u32(0), e.u32(4)};
+            file.slice(entry.offset, entry.size);
+            wad.entries.emplace(lower(e.name(16, 16)), entry);
         }
     }
     return wad;
@@ -273,7 +279,11 @@ std::vector<TextureRef> readTextures(View lump, const std::vector<Wad>& wads, Ma
             mip = {};
             for (const auto& wad : wads) {
                 auto found = wad.entries.find(name);
-                if (found != wad.entries.end()) { mip = found->second; break; }
+                if (found != wad.entries.end()) {
+                    const auto entry = found->second;
+                    mip = View{wad.bytes.data(), wad.bytes.size()}.slice(entry.offset, entry.size);
+                    break;
+                }
             }
         }
         if (mip.size) {

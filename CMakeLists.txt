@@ -26,6 +26,12 @@ FetchContent_Declare(nativefiledialog
     URL https://codeload.github.com/btzy/nativefiledialog-extended/tar.gz/refs/tags/v1.3.0
     URL_HASH SHA256=2fea19102cf4d5283a80fb87a784792166988e85bb92baa962d34f72b22dcc1a
 )
+# yaml-cpp 0.8.0 declares CMake 3.4. CMake 4 requires a 3.5 policy floor.
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
+    if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM OR CMAKE_POLICY_VERSION_MINIMUM VERSION_LESS "3.5")
+        set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+    endif()
+endif()
 FetchContent_MakeAvailable(raylib yaml-cpp nativefiledialog)
 
 set(recast_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/recastnavigation")
