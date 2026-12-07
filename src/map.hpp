@@ -44,7 +44,31 @@ struct MapEntity {
     bool included = true;
 };
 
+struct NavTriangle {
+    std::array<Vec3, 3> vertices;  // Unscaled Recast coordinates.
+    int surface = 61;
+};
+
+struct BuildTriangle {
+    std::array<Vec3, 3> vertices;  // Unscaled Recast coordinates.
+    // surfaceIndex is -1 for geometry outside RecastDemo's BSP surface table.
+    int entity, surfaceIndex, defaultSurface;
+};
+
+struct BuildGeometry {
+    std::vector<BuildTriangle> triangles;
+    std::vector<int> surfaceTypes;
+    // Certain nonstandard entity records yield no stable legacy triangle index.
+    std::optional<std::size_t> firstAmbiguousSurface;
+    std::size_t portableSurfaceCount() const { return firstAmbiguousSurface.value_or(surfaceTypes.size()); }
+    void setIncluded(int entity, bool included);
+    std::vector<NavTriangle> selected(const std::vector<MapEntity>& entities) const;
+    std::vector<int> exportSurfaces(const std::vector<int>& previous) const;
+    std::size_t applySurfaces(const std::vector<int>& saved);
+};
+
 struct Map {
+    BuildGeometry build;
     std::vector<Pixels> textures;  // Index zero is the shared checkerboard.
     std::vector<Pixels> lightmaps;
     std::map<SurfaceBatch, std::vector<Vertex>> batches;

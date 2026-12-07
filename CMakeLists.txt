@@ -28,9 +28,20 @@ FetchContent_Declare(nativefiledialog
 )
 FetchContent_MakeAvailable(raylib yaml-cpp nativefiledialog)
 
-add_executable(evobuilder src/main.cpp src/map.cpp src/profiles.cpp src/renderer.cpp)
+set(recast_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/recastnavigation")
+file(GLOB recast_sources CONFIGURE_DEPENDS
+    "${recast_dir}/Recast/Source/*.cpp" "${recast_dir}/Detour/Source/*.cpp"
+    "${recast_dir}/DetourTileCache/Source/*.cpp")
+add_library(goldsrc_recast STATIC ${recast_sources}
+    "${recast_dir}/chunky/ChunkyTriMesh.cpp" "${recast_dir}/fastlz/fastlz.c")
+target_include_directories(goldsrc_recast PUBLIC "${recast_dir}/Recast/Include"
+    "${recast_dir}/Detour/Include" "${recast_dir}/DetourTileCache/Include"
+    "${recast_dir}/chunky" "${recast_dir}/fastlz")
+
+add_executable(evobuilder src/main.cpp src/map.cpp src/profiles.cpp src/profile_editor.cpp
+    src/renderer.cpp src/navmesh.cpp src/navfile.cpp src/navtools.cpp)
 set_target_properties(evobuilder PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
-target_link_libraries(evobuilder PRIVATE raylib yaml-cpp::yaml-cpp nfd::nfd)
+target_link_libraries(evobuilder PRIVATE raylib yaml-cpp::yaml-cpp nfd::nfd goldsrc_recast)
 if(WIN32)
     set_target_properties(evobuilder PROPERTIES WIN32_EXECUTABLE YES)
     if(MSVC)

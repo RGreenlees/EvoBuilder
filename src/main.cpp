@@ -1,5 +1,8 @@
 #include "renderer.hpp"
 #include "profiles.hpp"
+#include "profile_editor.hpp"
+#include "navmesh.hpp"
+#include "navtools.hpp"
 #include <nfd.h>
 #include <raymath.h>
 #include <rlgl.h>
@@ -7,6 +10,7 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <sstream>
 
 namespace {
 namespace fs = std::filesystem;
@@ -36,6 +40,29 @@ bool hover(Rectangle rect) { return CheckCollisionPointRec(GetMousePosition(), r
 void button(Rectangle rect, const std::string& title, bool enabled = true) {
     DrawRectangleRec(rect, enabled && hover(rect) ? line : surface);
     clipped(title, int(rect.x) + 10, int(rect.y) + 8, int(rect.width) - 20, 16, enabled ? text : muted);
+}
+
+void radio(Rectangle rect, const std::string& title, bool selected, bool enabled = true) {
+    if (enabled && hover(rect)) DrawRectangleRec(rect, surface);
+    const int x = int(rect.x) + 9, y = int(rect.y + rect.height / 2);
+    DrawCircleLines(x, y, 6, enabled ? accent : muted);
+    if (selected) DrawCircle(x, y, 3, enabled ? accent : muted);
+    clipped(title, x + 16, y - 9, int(rect.width) - 28, 16, enabled ? text : muted);
+}
+
+std::vector<std::string> wrapText(const std::string& message, int width, int size) {
+    std::vector<std::string> lines;
+    std::string lineText, word;
+    std::istringstream words(message);
+    while (words >> word) {
+        auto next = lineText.empty() ? word : lineText + " " + word;
+        if (!lineText.empty() && MeasureTextEx(uiFont, next.c_str(), float(size), letterSpacing(size)).x > width) {
+            lines.push_back(std::move(lineText));
+            lineText = std::move(word);
+        } else lineText = std::move(next);
+    }
+    if (!lineText.empty()) lines.push_back(std::move(lineText));
+    return lines;
 }
 
 void editName(std::string& name, bool& replace) {
@@ -116,6 +143,7 @@ std::optional<evo::Profile> chooseProfile(const fs::path& directory, const fs::p
         const Rectangle create{list.x, card.y + 401, list.width, 34};
         const Rectangle nameField{card.x + 274, card.y + 143, 386, 34};
         const Rectangle browse{card.x + 274, card.y + 267, 158, 34};
+        const Rectangle navigation{card.x + 274, card.y + 312, 234, 34};
         const Rectangle secondary{card.x + 416, card.y + 401, 80, 34};
         const Rectangle primary{card.x + 506, card.y + 401, 154, 34};
         const auto row = [&](int i) {
@@ -139,6 +167,7 @@ std::optional<evo::Profile> chooseProfile(const fs::path& directory, const fs::p
             if (click) nameFocused = hover(nameField);
             if (nameFocused) editName(draft->name, replaceName);
             if (click && hover(browse)) browseModFolder(draft->modDirectory, error);
+            if (click && hover(navigation)) evo::editNavigationProfile(*draft, uiFont);
             const bool submit = (click && hover(primary)) || (nameFocused && IsKeyPressed(KEY_ENTER));
             if (submit && !draft->modDirectory.empty()) {
                 try {
@@ -219,7 +248,10 @@ std::optional<evo::Profile> chooseProfile(const fs::path& directory, const fs::p
                     EndScissorMode();
                 } else label(path, x + 274, y + 226, 16, text);
             }
-            if (draft) button(browse, "Browse...");
+            if (draft) {
+                button(browse, "Browse...");
+                button(navigation, "Navigation settings");
+            }
             button(secondary, draft ? "Cancel" : "Edit");
             button(primary, draft ? "Save & Use" : "Use Profile", !profile->modDirectory.empty());
             clipped(error, x + 274, y + 365, 386, 15, warning);
@@ -300,12 +332,60 @@ void viewer() {
     bool brightnessSaveFailed = false;
     Camera camera, home;
     std::unique_ptr<evo::Scene> scene;
+    evo::BuildGeometry geometry;
+    evo::Navigation nav;
+    evo::NavTools tools;
+    const std::array toolModes{evo::NavTool::Test, evo::NavTool::Links, evo::NavTool::Volumes, evo::NavTool::Hints};
+    const std::array<std::string, 4> toolNames{"Test Navmesh", "Create Off-Mesh Links", "Modify Nav Mesh", "Place Nav Hints"};
+    auto activeTool = evo::NavTool::None;
+    int meshIndex = 0, firstMesh = 0;
+    std::vector<int> builtSurfaces;
+    fs::path navFile;
+    std::string navStatus;
+    bool navFailed = false;
     int selectedEntity = evo::noEntity;
     std::map<fs::path, std::map<int, bool>> buildChoices;
     std::string error, failedFile;
     std::size_t faces = 0, missingTextures = 0;
     std::vector<std::string> missingWads;
     RenderTexture2D target{};
+
+    auto resetTools = [&] {
+        meshIndex = firstMesh = 0;
+        tools.reset();
+        tools.select(activeTool);
+    };
+    auto generateMesh = [&] {
+        const auto input = geometry.selected(scene->mapEntities());
+        auto surfaces = geometry.exportSurfaces(builtSurfaces);
+        nav.build(input, profile->navigation);
+        builtSurfaces = std::move(surfaces);
+        if (activeTool == evo::NavTool::None) activeTool = evo::NavTool::Test;
+        resetTools();
+        navStatus = "Generated from " + std::to_string(input.size()) + " triangles.";
+    };
+    auto loadMesh = [&] {
+        auto surfaces = geometry.surfaceTypes;
+        nav.load(navFile, surfaces, profile->navigation, geometry.firstAmbiguousSurface);
+        builtSurfaces = std::move(surfaces);
+        const auto count = geometry.applySurfaces(builtSurfaces);
+        // Some textures are always illusionary. Use the other faces to
+        // recover brush inclusion from the legacy per-triangle surface table.
+        std::vector<int> included(scene->mapEntities().size(), -1);
+        for (const auto& tri : geometry.triangles) {
+            if (tri.entity == evo::noEntity || tri.surfaceIndex < 0 || std::size_t(tri.surfaceIndex) >= count ||
+                tri.defaultSurface == 62) continue;
+            included[tri.entity] = std::max(included[tri.entity], int(geometry.surfaceTypes[tri.surfaceIndex] != 62));
+        }
+        for (int id = 0; id < int(included.size()); ++id) {
+            if (included[id] < 0) continue;
+            scene->setIncluded(id, included[id] != 0);
+            buildChoices[maps[selected]][id] = included[id] != 0;
+        }
+        if (activeTool == evo::NavTool::None) activeTool = evo::NavTool::Test;
+        resetTools();
+        navStatus = "Loaded " + navFile.filename().u8string();
+    };
 
     auto persistBrightness = [&] {
         if (profile->brightness == savedBrightness) return;
@@ -341,7 +421,10 @@ void viewer() {
             auto map = evo::loadMap(maps[index], modDirectory, modDirectory.parent_path() / "valve");
             if (const auto choices = buildChoices.find(maps[index]); choices != buildChoices.end()) {
                 for (auto [id, included] : choices->second)
-                    if (id < int(map.entities.size())) map.entities[id].included = included;
+                    if (id < int(map.entities.size())) {
+                        map.entities[id].included = included;
+                        map.build.setIncluded(id, included);
+                    }
             }
             auto next = std::make_unique<evo::Scene>();
             next->upload(map);
@@ -351,6 +434,13 @@ void viewer() {
             missingTextures = map.missingTextures;
             missingWads = std::move(map.missingWads);
             scene = std::move(next);
+            geometry = std::move(map.build);
+            nav.clear();
+            builtSurfaces.clear();
+            activeTool = evo::NavTool::None;
+            resetTools();
+            navStatus.clear();
+            navFile = modDirectory / "navmeshes" / maps[index].filename().replace_extension(".nav");
             selected = index;
             selectedEntity = evo::noEntity;
             error.clear();
@@ -369,14 +459,28 @@ void viewer() {
         const Rectangle viewport{float(sidebar), 0, float(viewWidth), float(h)};
         const Rectangle selectionPanel{viewport.x, float(h - selectionHeight), viewport.width, selectionHeight};
         const Rectangle buildToggle{selectionPanel.x + 14, selectionPanel.y + 80, 156, 34};
-        const Rectangle selector{16, 158, sidebar - 32, 36};
+        const Rectangle selector{16, 116, sidebar - 32, 32};
         const Rectangle switchProfile{float(w - sidebar + 16), 16, sidebar - 32, 36};
-        const Rectangle bakedButton{16, 254, 110, 36}, brightButton{130, 254, 114, 36};
-        constexpr int trackStart = 22, trackEnd = sidebar - 22, trackY = 338;
+        const Rectangle bakedButton{16, 182, 110, 32}, brightButton{130, 182, 114, 32};
+        constexpr int trackStart = 22, trackEnd = sidebar - 22, trackY = 252;
         const Rectangle slider{16, trackY - 12, sidebar - 32, 24};
-        const Rectangle hullSelector{16, 379, sidebar - 32, 36};
-        constexpr int listY = 196, rowH = 32;
-        const Rectangle hullList{16, 417, sidebar - 32, float(hullNames.size() * rowH)};
+        const Rectangle hullSelector{16, 293, sidebar - 32, 32};
+        constexpr int listY = 148, rowH = 32;
+        const Rectangle hullList{16, 325, sidebar - 32, float(hullNames.size() * rowH)};
+        const Rectangle generate{16, 347, sidebar - 32, 34}, save{16, 387, 110, 34}, load{134, 387, 110, 34};
+        const auto canLoad = [&] {
+            std::error_code ec;
+            return scene && fs::is_regular_file(navFile, ec);
+        };
+        const int meshRows = std::min(nav.meshCount(), std::max(1, (h - 590) / 25));
+        firstMesh = std::clamp(firstMesh, 0, nav.meshCount() - meshRows);
+        const Rectangle meshList{16, 452, sidebar - 32, float(meshRows * 25)};
+        const auto meshRow = [&](int i) { return Rectangle{16, meshList.y + i * 25, meshList.width, 25}; };
+        const auto toolRow = [&](int i) { return Rectangle{switchProfile.x, 77.f + i * 28, switchProfile.width, 28}; };
+        const auto toolEnabled = [&](evo::NavTool mode) {
+            return scene && (nav.meshCount() || mode == evo::NavTool::Volumes || mode == evo::NavTool::Hints);
+        };
+        const Rectangle options{switchProfile.x, 202, switchProfile.width, float(h - 216)};
         int rows = std::min(int(maps.size()), std::max(1, (h - listY - 16) / rowH));
         firstRow = std::clamp(firstRow, 0, int(maps.size()) - rows);
         Rectangle list{16, listY, sidebar - 32, float(rows * rowH)};
@@ -385,6 +489,11 @@ void viewer() {
             persistBrightness();
             const auto previous = profile->file;
             scene.reset();
+            nav.clear();
+            resetTools();
+            geometry = {};
+            navStatus.clear();
+            navFile.clear();
             selectedEntity = evo::noEntity;
             if (target.id) UnloadRenderTexture(target);
             target = {};
@@ -420,6 +529,39 @@ void viewer() {
                 else open = false;
             }
         } else if (!flying) {
+            if (click && ((scene && hover(generate)) || (nav.meshCount() && hover(save)) || (hover(load) && canLoad()))) {
+                try {
+                    navFailed = false;
+                    if (hover(generate)) generateMesh();
+                    else if (hover(load)) loadMesh();
+                    else {
+                        fs::create_directories(navFile.parent_path());
+                        nav.save(navFile, builtSurfaces);
+                        navStatus = "Saved " + navFile.filename().u8string();
+                    }
+                    error.clear();
+                } catch (const std::exception& e) {
+                    navFailed = true;
+                    navStatus = e.what();
+                    TraceLog(LOG_WARNING, "Navmesh: %s", e.what());
+                }
+            }
+            if (nav.meshCount()) {
+                if (hover(meshList)) {
+                    firstMesh = std::clamp(firstMesh - int(std::round(GetMouseWheelMove())), 0, nav.meshCount() - meshRows);
+                    if (click) {
+                        meshIndex = firstMesh + std::clamp((GetMouseY() - int(meshList.y)) / 25, 0, meshRows - 1);
+                        selectedEntity = evo::noEntity;
+                    }
+                }
+            }
+            for (int i = 0; click && i < int(toolModes.size()); ++i) {
+                if (toolEnabled(toolModes[i]) && hover(toolRow(i))) {
+                    activeTool = toolModes[i];
+                    tools.select(activeTool);
+                    selectedEntity = evo::noEntity;
+                }
+            }
             if (click && hover(hullSelector)) hullOpen = true;
             if (click && hover(selector) && !maps.empty()) {
                 open = true;
@@ -458,13 +600,31 @@ void viewer() {
                     const bool include = !scene->entity(selectedEntity).included;
                     buildChoices[maps[selected]][selectedEntity] = include;
                     scene->setIncluded(selectedEntity, include);
+                    geometry.setIncluded(selectedEntity, include);
+                    if (nav.meshCount()) {
+                        navStatus = "Build selection changed. Regenerate to apply.";
+                        navFailed = false;
+                    }
                 }
             } else {
                 auto mouse = GetMousePosition();
                 mouse.x -= viewport.x;
                 const auto ray = GetScreenToWorldRayEx(mouse, camera.view(), viewWidth, h);
-                const int picked = scene->pick(ray);
-                selectedEntity = picked == selectedEntity ? evo::noEntity : picked;
+                if (activeTool != evo::NavTool::None && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)) {
+                    selectedEntity = evo::noEntity;
+                    if (const auto hit = scene->pickBuildSurface(ray, geometry)) {
+                        try {
+                            tools.click(*hit, IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT),
+                                        nav, profile->navigation, meshIndex);
+                        } catch (const std::exception& e) {
+                            navFailed = true;
+                            navStatus = e.what();
+                        }
+                    }
+                } else {
+                    const int picked = scene->pick(ray);
+                    selectedEntity = picked == selectedEntity ? evo::noEntity : picked;
+                }
             }
         }
         if (scene && IsKeyPressed(KEY_R)) camera = home;
@@ -480,6 +640,7 @@ void viewer() {
             BeginMode3D(view);
             scene->draw(baked, profile->brightness / 100.f, view);
             scene->drawHull();
+            if (activeTool != evo::NavTool::None) tools.draw3D(nav, profile->navigation, meshIndex);
             if (selectedEntity != evo::noEntity) scene->drawSelection(selectedEntity);
             EndMode3D();
             EndTextureMode();
@@ -489,6 +650,7 @@ void viewer() {
         int cx = sidebar + viewWidth / 2;
         if (scene && target.id) {
             DrawTextureRec(target.texture, {0, 0, float(viewWidth), -float(h)}, {float(sidebar), 0}, WHITE);
+            if (activeTool != evo::NavTool::None) tools.drawLabels(camera.view(), viewport, uiFont, nav, profile->navigation, meshIndex);
         } else {
             BeginScissorMode(sidebar, 0, viewWidth, h);
             centered(maps.empty() ? "No BSP files found" : "Select a map", cx, h / 2 - 30,
@@ -518,10 +680,15 @@ void viewer() {
         DrawRectangle(w - sidebar, 0, sidebar, h, panel);
         DrawLine(w - sidebar, 0, w - sidebar, h, line);
         button(switchProfile, "Switch Profile");
-        if (brightnessSaveFailed)
-            label("Could not save brightness.", w - sidebar + 16, 70, 15, warning);
+        label("Navmesh tools", int(switchProfile.x), 58, 15, muted);
+        for (int i = 0; i < int(toolModes.size()); ++i)
+            radio(toolRow(i), toolNames[i], bool(scene) && activeTool == toolModes[i], toolEnabled(toolModes[i]));
+        if (scene && activeTool != evo::NavTool::None) {
+            DrawLine(int(options.x), 193, w - 16, 193, line);
+            tools.panel(options, uiFont, nav, profile->navigation, meshIndex);
+        }
         label("EvoBuilder", 16, 16, 27, text);
-        DrawLine(16, 56, 244, 56, line);
+        DrawLine(16, 52, 244, 52, line);
         auto dropdown = [&](Rectangle rect, const std::string& title, bool active) {
             DrawRectangleRec(rect, active && hover(rect) ? line : surface);
             int y = int(rect.y);
@@ -529,43 +696,73 @@ void viewer() {
             DrawLine(222, y + 16, 227, y + 21, accent);
             DrawLine(227, y + 21, 232, y + 16, accent);
         };
-        label("Profile", 16, 70, 16, muted);
-        clipped(profile->name, 16, 98, sidebar - 32, 17, text);
-        label("Map", 16, 134, 16, muted);
+        label("Profile", 16, 62, 16, muted);
+        clipped(profile->name, 74, 62, sidebar - 90, 16, text);
+        label("Map", 16, 93, 16, muted);
         dropdown(selector, selected < 0 ? "Choose a BSP" : maps[selected].filename().u8string(), !maps.empty());
-        label("Lighting", 16, 229, 16, muted);
+        label("Lighting", 16, 160, 16, muted);
         DrawRectangleRec(bakedButton, baked ? accent : surface);
         DrawRectangleRec(brightButton, baked ? surface : accent);
-        centered("Baked", 71, 262, 16, baked ? panel : text);
-        centered("Full-bright", 187, 262, 16, baked ? text : panel);
-        label("Brightness", 16, 304, 16, muted);
+        centered("Baked", 71, 190, 16, baked ? panel : text);
+        centered("Full-bright", 187, 190, 16, baked ? text : panel);
+        label(brightnessSaveFailed ? "Brightness save failed" : "Brightness", 16, 224, 16, brightnessSaveFailed ? warning : muted);
         const int brightness = baked ? profile->brightness : evo::defaultBrightness;
-        centered(std::to_string(brightness) + "%", 221, 304, 16, baked ? text : muted);
+        centered(std::to_string(brightness) + "%", 221, 224, 16, baked ? text : muted);
         int thumb = trackStart + int(std::lround((trackEnd - trackStart) * brightness / 100.f));
         DrawRectangle(trackStart, trackY - 2, trackEnd - trackStart, 4, line);
         if (baked) DrawRectangle(trackStart, trackY - 2, thumb - trackStart, 4, accent);
         DrawCircle(thumb, trackY, 6, baked ? (draggingBrightness || hover(slider) ? text : accent) : muted);
-        label("Collision Hull", 16, 355, 16, muted);
+        label("Collision Hull", 16, 272, 16, muted);
         dropdown(hullSelector, hullNames[hull], true);
+        DrawLine(16, 336, 244, 336, line);
+        button(generate, nav.meshCount() ? "Regenerate Navmesh" : "Generate Navmesh", bool(scene));
+        button(save, "Save .nav", nav.meshCount() > 0);
+        button(load, "Load .nav", canLoad());
+        int infoY = 435;
+        if (nav.meshCount()) {
+            label("Display mesh", 16, 431, 15, muted);
+            for (int i = 0; i < meshRows; ++i)
+                radio(meshRow(i), profile->navigation.meshes[firstMesh + i].name, meshIndex == firstMesh + i);
+            if (meshRows < nav.meshCount())
+                DrawRectangle(241, int(meshList.y + firstMesh * meshList.height / nav.meshCount()), 3,
+                              int(meshRows * meshList.height / nav.meshCount()), accent);
+            infoY = int(meshList.y + meshList.height) + 8;
+        }
         if (scene) {
-            DrawLine(16, 429, 244, 429, line);
             label(hullStatus.empty() ? std::to_string(faces) + " faces" : hullStatus,
-                  16, 441, 16, hullStatus.empty() ? muted : warning);
-            if (missingTextures) label(std::to_string(missingTextures) + " missing textures", 16, 465, 16, warning);
+                  16, infoY, 16, hullStatus.empty() ? muted : warning);
+            if (missingTextures) label(std::to_string(missingTextures) + " missing textures", 16, infoY + 22, 16, warning);
             if (!missingWads.empty()) {
-                label("Unavailable WADs", 16, 491, 16, warning);
-                int y = 512;
+                label("Unavailable WADs", 16, infoY + 44, 16, warning);
+                int y = infoY + 65;
                 for (const auto& name : missingWads) {
-                    if (y + 20 >= h - 138) break;
+                    if (y + 20 >= h - 104) break;
                     clipped(name, 16, y, 228, 15, muted);
                     y += 22;
                 }
             }
         }
-        DrawLine(16, h - 126, 244, h - 126, line);
-        label("Hold right mouse to fly", 16, h - 110, 16, text);
-        label("WASD move     Q / E down / up", 16, h - 83, 14, muted);
-        label("Shift fast          R reset view", 16, h - 59, 14, muted);
+        DrawLine(16, h - 100, 244, h - 100, line);
+        label("Hold right mouse to fly", 16, h - 91, 16, text);
+        label("WASD move     Q / E down / up", 16, h - 68, 14, muted);
+        label("Shift fast          R reset view", 16, h - 47, 14, muted);
+        if (scene && activeTool != evo::NavTool::None) label("Alt-click to select an entity", 16, h - 26, 14, muted);
+        if (scene && (!navStatus.empty() || activeTool != evo::NavTool::None)) {
+            const auto status = wrapText(navStatus, viewWidth - 20, 15);
+            const auto help = wrapText(tools.help(), viewWidth - 20, 15);
+            const int bottom = selectedEntity == evo::noEntity ? h : h - selectionHeight;
+            const int barHeight = 10 + 20 * int(status.size() + help.size());
+            int y = bottom - barHeight + 5;
+            DrawRectangle(sidebar, bottom - barHeight, viewWidth, barHeight, Fade(panel, 0.94f));
+            for (const auto& row : status) {
+                clipped(row, sidebar + 10, y, viewWidth - 20, 15, navFailed ? warning : text);
+                y += 20;
+            }
+            for (const auto& row : help) {
+                clipped(row, sidebar + 10, y, viewWidth - 20, 15, muted);
+                y += 20;
+            }
+        }
         if (open) {
             DrawRectangleRec(list, surface);
             for (int i = 0; i < rows; ++i) {

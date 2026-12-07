@@ -15,6 +15,8 @@ public:
     void upload(const Map& map);
     void draw(bool baked, float bakedBrightness, const Camera3D& camera);
     int pick(Ray ray) const;
+    std::optional<Vec3> pickBuildSurface(Ray ray, const BuildGeometry& geometry) const;
+    const std::vector<MapEntity>& mapEntities() const { return entities; }
     const MapEntity& entity(int id) const { return entities[id]; }
     void setIncluded(int id, bool included) { entities[id].included = included; }
     void drawSelection(int id) const;

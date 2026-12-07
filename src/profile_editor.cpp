@@ -1,0 +1,416 @@
+#include "profile_editor.hpp"
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <iomanip>
+#include <sstream>
+
+namespace evo {
+namespace {
+constexpr Color background{17, 22, 27, 255}, panel{29, 35, 42, 255}, surface{43, 51, 61, 255};
+constexpr Color border{61, 73, 84, 255}, text{230, 236, 240, 255}, muted{157, 172, 184, 255};
+constexpr Color accent{108, 216, 188, 255}, warning{245, 186, 121, 255};
+enum class Tab { File, Flags, Areas, Connections, Meshes, Agents, Hints };
+constexpr const char* tabs[] = {"File", "Flags", "Areas", "Links", "Meshes", "Agents", "Hints"};
+
+void label(Font font, Rectangle r, const std::string& value, Color color, int size = 16) {
+    BeginScissorMode(int(r.x), int(r.y), int(r.width), int(r.height));
+    DrawTextEx(font, value.c_str(), {r.x + 7, r.y + (r.height - size) / 2}, float(size), 0.5f, color);
+    EndScissorMode();
+}
+bool over(Rectangle r) { return CheckCollisionPointRec(GetMousePosition(), r); }
+bool button(Font font, Rectangle r, const std::string& title, bool click, bool selected = false, bool enabled = true) {
+    DrawRectangleRec(r, enabled && over(r) ? border : surface);
+    if (selected) DrawRectangleLinesEx(r, 1, accent);
+    label(font, r, title, enabled ? text : muted);
+    return enabled && click && over(r);
+}
+
+std::string number(float value) {
+    std::ostringstream out;
+    out << std::setprecision(8) << value;
+    return out.str();
+}
+std::string number(int value) { return std::to_string(value); }
+std::string colorHex(ProfileColor c) {
+    char buffer[8];
+    std::snprintf(buffer, sizeof(buffer), "#%02X%02X%02X", unsigned(c[0]), unsigned(c[1]), unsigned(c[2]));
+    return buffer;
+}
+template<class T> bool parseNumber(const std::string& value, T& target) {
+    std::istringstream stream(value);
+    T parsed;
+    if (!(stream >> parsed) || !stream.eof() || !std::isfinite(double(parsed))) return false;
+    target = parsed;
+    return true;
+}
+
+struct Input {
+    std::string title, value, error;
+    std::function<bool(const std::string&)> store;
+    bool replace = true;
+};
+
+void drawInput(Font font, Input& input, int width, int height, bool click) {
+    DrawRectangle(0, 0, width, height, {0, 0, 0, 160});
+    const Rectangle box{float(width / 2 - 265), float(height / 2 - 97), 530, 194};
+    DrawRectangleRec(box, panel);
+    DrawRectangleLinesEx(box, 1, border);
+    label(font, {box.x + 10, box.y + 8, 500, 35}, input.title, text, 20);
+    const Rectangle entry{box.x + 16, box.y + 54, 498, 36};
+    DrawRectangleRec(entry, input.replace ? border : surface);
+    DrawRectangleLinesEx(entry, 1, accent);
+    const float textWidth = MeasureTextEx(font, input.value.c_str(), 16, 0.5f).x;
+    BeginScissorMode(int(entry.x + 6), int(entry.y), int(entry.width - 12), int(entry.height));
+    DrawTextEx(font, input.value.c_str(), {entry.x + 7 - std::max(0.f, textWidth - entry.width + 18), entry.y + 10}, 16, 0.5f, text);
+    EndScissorMode();
+    label(font, {box.x + 10, box.y + 93, 504, 30}, input.error, warning);
+    const bool cancel = button(font, {box.x + 316, box.y + 142, 94, 34}, "Cancel", click);
+    const bool apply = button(font, {box.x + 420, box.y + 142, 94, 34}, "Set", click);
+    if (cancel || IsKeyPressed(KEY_ESCAPE)) { input = {}; return; }
+    const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    if (ctrl && IsKeyPressed(KEY_A)) input.replace = true;
+    auto append = [&](std::string_view s) {
+        if (input.replace) input.value.clear();
+        input.replace = false;
+        input.value.append(s);
+        input.error.clear();
+    };
+    if (ctrl && IsKeyPressed(KEY_V)) {
+        if (const char* paste = GetClipboardText()) {
+            std::string clean;
+            for (; *paste; ++paste) if (static_cast<unsigned char>(*paste) >= 32 && *paste != 127) clean += *paste;
+            append(clean);
+        }
+    }
+    for (int c = GetCharPressed(); c; c = GetCharPressed()) {
+        if (c < 32 || c == 127) continue;
+        int count;
+        const char* bytes = CodepointToUTF8(c, &count);
+        append({bytes, size_t(count)});
+    }
+    if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
+        if (input.replace) input.value.clear();
+        else if (!input.value.empty()) {
+            auto i = input.value.size() - 1;
+            while (i && (static_cast<unsigned char>(input.value[i]) & 0xc0) == 0x80) --i;
+            input.value.resize(i);
+        }
+        input.replace = false;
+    }
+    if (apply || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
+        if (input.store(input.value)) input = {};
+        else input.error = "Enter a valid value.";
+    }
+}
+
+struct Fields {
+    Font font;
+    Rectangle bounds;
+    int scroll, rows = 0;
+    bool click;
+    Input& input;
+
+    bool row(const std::string& title, const std::string& value, bool editable = true, const ProfileColor* rgb = nullptr) {
+        const float y = bounds.y + (rows++ - scroll) * 34;
+        if (y < bounds.y || y + 31 > bounds.y + bounds.height) return false;
+        const float split = std::min(205.f, bounds.width * 0.48f);
+        label(font, {bounds.x, y, split - 4, 31}, title, muted);
+        Rectangle cell{bounds.x + split, y, bounds.width - split, 31};
+        bool pressed = false;
+        if (editable) pressed = button(font, cell, value, click);
+        else label(font, cell, value, text);
+        if (rgb) DrawRectangle(int(cell.x + cell.width - 30), int(y + 6), 19, 19, {(*rgb)[0], (*rgb)[1], (*rgb)[2], 255});
+        return pressed;
+    }
+    void stringField(const std::string& title, std::string& value) {
+        if (row(title, value))
+            input = {title, value, {}, [&value](const auto& s) { value = s; return true; }};
+    }
+    template<class T> void numericField(const std::string& title, T& value) {
+        const auto formatted = number(value);
+        if (row(title, formatted))
+            input = {title, formatted, {}, [&value](const auto& s) { return parseNumber(s, value); }};
+    }
+    void colorField(ProfileColor& color) {
+        const auto hex = colorHex(color);
+        if (row("Color (RGB)", hex, true, &color))
+            input = {"Color (#RRGGBB)", hex, {}, [&color](const std::string& s) {
+                const auto begin = s.data() + (!s.empty() && s[0] == '#'), end = s.data() + s.size();
+                unsigned v = 0;
+                auto parsed = std::from_chars(begin, end, v, 16);
+                if (end - begin != 6 || parsed.ec != std::errc{} || parsed.ptr != end) return false;
+                color = {static_cast<unsigned char>(v >> 16), static_cast<unsigned char>(v >> 8), static_cast<unsigned char>(v)};
+                return true;
+            }};
+    }
+    void flagFields(const NavigationProfile& p, uint32_t& mask) {
+        for (const auto& flag : p.flags)
+            if (row(flag.name, mask & flag.mask ? "Enabled" : "Disabled")) mask ^= flag.mask;
+    }
+    template<class T> void names(T& entry) {
+        stringField("Name", entry.name);
+        stringField("Technical name", entry.technicalName);
+    }
+};
+
+void properties(Fields& fields, NavigationProfile& p, Tab tab, int index) {
+    switch (tab) {
+    case Tab::File:
+        fields.stringField("File magic", p.magic);
+        fields.numericField("File version", p.version);
+        break;
+    case Tab::Flags: {
+        auto& f = p.flags[index];
+        fields.names(f);
+        fields.row("Flag mask", std::to_string(f.mask), false);
+        fields.colorField(f.color);
+        if (fields.row("Teleport", f.teleport ? "Yes" : "No")) f.teleport = !f.teleport;
+        break;
+    }
+    case Tab::Areas: {
+        auto& a = p.areas[index];
+        fields.names(a);
+        fields.row("Area ID", std::to_string(a.id), false);
+        fields.colorField(a.color);
+        fields.flagFields(p, a.flags);
+        break;
+    }
+    case Tab::Connections: {
+        auto& c = p.connections[index];
+        fields.stringField("Name", c.name);
+        fields.row("Connection ID", std::to_string(c.id), false);
+        auto selected = std::find_if(p.areas.begin(), p.areas.end(), [&](const auto& a) { return a.id == c.area; });
+        if (fields.row("Area", selected->name + "  >"))
+            c.area = p.areas[(size_t(selected - p.areas.begin()) + 1) % p.areas.size()].id;
+        fields.flagFields(p, c.flags);
+        break;
+    }
+    case Tab::Meshes: {
+        auto& m = p.meshes[index];
+        fields.names(m);
+        fields.numericField("Radius", m.radius);
+        fields.numericField("Standing height", m.standingHeight);
+        fields.numericField("Crouching height", m.crouchingHeight);
+        fields.numericField("Maximum step", m.maxStep);
+        fields.numericField("Maximum slope (deg)", m.maxSlope);
+        break;
+    }
+    case Tab::Agents: {
+        auto& a = p.agents[index];
+        fields.names(a);
+        if (fields.row("Mesh type", p.meshes[a.mesh].name + "  >")) a.mesh = (a.mesh + 1) % int(p.meshes.size());
+        fields.flagFields(p, a.flags);
+        for (const auto& area : p.areas) fields.numericField(area.name + " cost", a.costs[area.id]);
+        break;
+    }
+    case Tab::Hints: {
+        auto& h = p.hints[index];
+        fields.names(h);
+        fields.row("Hint mask", std::to_string(h.mask), false);
+        break;
+    }
+    }
+}
+
+template<class T> void collectNames(std::vector<std::string>& out, const std::vector<T>& entries) {
+    for (const auto& x : entries) out.push_back(x.name);
+}
+std::vector<std::string> entryNames(const NavigationProfile& p, Tab tab) {
+    std::vector<std::string> names;
+    switch (tab) {
+    case Tab::File: names.emplace_back("Navmesh header"); break;
+    case Tab::Flags: collectNames(names, p.flags); break;
+    case Tab::Areas: collectNames(names, p.areas); break;
+    case Tab::Connections: collectNames(names, p.connections); break;
+    case Tab::Meshes: collectNames(names, p.meshes); break;
+    case Tab::Agents: collectNames(names, p.agents); break;
+    case Tab::Hints: collectNames(names, p.hints); break;
+    }
+    return names;
+}
+template<class T> uint32_t nextMask(const std::vector<T>& list) {
+    uint32_t used = 0;
+    for (const auto& x : list) used |= x.mask;
+    return ~used & (used + 1);
+}
+template<class T> int nextId(const std::vector<T>& list, int id) {
+    while (std::any_of(list.begin(), list.end(), [id](const auto& x) { return x.id == id; })) ++id;
+    return id;
+}
+template<class T> std::string newTechnicalName(const std::vector<T>& entries, const char* prefix) {
+    for (int i = 1; ; ++i) {
+        auto name = prefix + std::to_string(i);
+        if (std::none_of(entries.begin(), entries.end(), [&](const auto& x) { return x.technicalName == name; })) return name;
+    }
+}
+std::string addEntry(NavigationProfile& p, Tab tab) {
+    const auto walk = std::find_if(p.areas.begin(), p.areas.end(), [](const auto& a) { return a.id == 1; });
+    switch (tab) {
+    case Tab::File: break;
+    case Tab::Flags: {
+        auto mask = nextMask(p.flags);
+        if (!mask) return "All 32 movement flag bits are in use.";
+        p.flags.push_back({mask, "New flag", newTechnicalName(p.flags, "NAV_FLAG_"), {180, 180, 180}});
+        break;
+    }
+    case Tab::Areas: {
+        auto id = nextId(p.areas, 1);
+        if (id > 60) return "All area IDs are in use.";
+        p.areas.push_back({id, "New area", newTechnicalName(p.areas, "NAV_AREA_"), walk->flags, {180, 180, 180}});
+        break;
+    }
+    case Tab::Connections:
+        p.connections.push_back({nextId(p.connections, 0), "New connection", 1, walk->flags});
+        break;
+    case Tab::Meshes: {
+        if (p.meshes.size() == 8) return "All eight mesh types are in use.";
+        MeshType m;
+        m.name = "New mesh";
+        m.technicalName = newTechnicalName(p.meshes, "NAV_MESH_");
+        p.meshes.push_back(m);
+        break;
+    }
+    case Tab::Agents: {
+        AgentDefinition a;
+        a.name = "New agent";
+        a.technicalName = newTechnicalName(p.agents, "NAV_PROFILE_");
+        a.flags = p.agents.front().flags;
+        p.agents.push_back(a);
+        break;
+    }
+    case Tab::Hints: {
+        auto mask = nextMask(p.hints);
+        if (!mask) return "All 32 hint bits are in use.";
+        p.hints.push_back({mask, "New hint", newTechnicalName(p.hints, "NAV_HINT_")});
+        break;
+    }
+    }
+    return {};
+}
+
+// Reject removals that would silently change another definition's meaning.
+std::string removeEntry(NavigationProfile& p, Tab tab, int index) {
+    switch (tab) {
+    case Tab::File: break;
+    case Tab::Flags: {
+        const auto mask = p.flags[index].mask;
+        auto uses = [mask](const auto& x) { return (x.flags & mask) != 0; };
+        if (std::any_of(p.areas.begin(), p.areas.end(), uses) || std::any_of(p.agents.begin(), p.agents.end(), uses) ||
+            std::any_of(p.connections.begin(), p.connections.end(), uses))
+            return "Remove this flag from areas, agents and links first.";
+        p.flags.erase(p.flags.begin() + index);
+        break;
+    }
+    case Tab::Areas: {
+        const int id = p.areas[index].id;
+        if (id == 1 || id == 2) return "The builder requires the walk and crouch areas.";
+        if (std::any_of(p.connections.begin(), p.connections.end(), [id](const auto& c) { return c.area == id; }))
+            return "Change the links that use this area first.";
+        p.areas.erase(p.areas.begin() + index);
+        for (auto& agent : p.agents) agent.costs[id] = 1;
+        break;
+    }
+    case Tab::Connections: p.connections.erase(p.connections.begin() + index); break;
+    case Tab::Meshes:
+        if (p.meshes.size() == 1) return "Keep at least one mesh type.";
+        for (const auto& a : p.agents) if (a.mesh == index) return "Assign another mesh to the agents that use this type first.";
+        p.meshes.erase(p.meshes.begin() + index);
+        for (auto& a : p.agents) if (a.mesh > index) --a.mesh;
+        break;
+    case Tab::Agents:
+        if (p.agents.size() == 1) return "Keep at least one agent profile.";
+        p.agents.erase(p.agents.begin() + index);
+        break;
+    case Tab::Hints: p.hints.erase(p.hints.begin() + index); break;
+    }
+    return {};
+}
+}
+
+void editNavigationProfile(Profile& draft, Font font) {
+    auto p = draft.navigation;
+    Tab tab = Tab::File;
+    int index = 0, listScroll = 0, fieldScroll = 0, fieldCount = 0;
+    Input input;
+    std::string error;
+    while (!WindowShouldClose()) {
+        const int w = GetScreenWidth(), h = GetScreenHeight();
+        const float width = float(std::min(w - 32, 990)), height = float(std::min(h - 32, 740));
+        const float x = (w - width) / 2, y = (h - height) / 2;
+        const float col = std::min(236.f, width * .29f);
+        const Rectangle list{x + 15, y + 124, col, height - 255};
+        const Rectangle details{x + 31 + col, list.y, width - col - 48, height - 206};
+        const bool modal = bool(input.store);
+        const bool pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT), click = pressed && !modal;
+        if (!modal && IsKeyPressed(KEY_ESCAPE)) return;
+        bool done = false;
+        BeginDrawing();
+        ClearBackground(background);
+        DrawRectangle(int(x), int(y), int(width), int(height), panel);
+        label(font, {x + 10, y + 9, width - 30, 42}, "Navigation profile", text, 26);
+        const float tabWidth = (width - 30) / 7;
+        for (int i = 0; i < 7; ++i) {
+            if (button(font, {x + 15 + i * tabWidth, y + 64, tabWidth - 3, 34}, tabs[i], click, tab == Tab(i))) {
+                tab = Tab(i);
+                index = listScroll = fieldScroll = fieldCount = 0;
+                error.clear();
+            }
+        }
+        auto names = entryNames(p, tab);
+        const int visible = std::max(1, int(list.height / 34));
+        const int visibleFields = std::max(1, int(details.height / 34));
+        const int wheel = modal ? 0 : int(std::round(GetMouseWheelMove()));
+        if (over(list)) listScroll -= wheel;
+        listScroll = std::clamp(listScroll, 0, std::max(0, int(names.size()) - visible));
+        if (over(details)) fieldScroll -= wheel;
+        fieldScroll = std::clamp(fieldScroll, 0, std::max(0, fieldCount - visibleFields));
+        for (int i = listScroll; i < int(names.size()) && i < listScroll + visible; ++i)
+            if (button(font, {list.x, list.y + 34 * (i - listScroll), list.width, 31}, names[i], click, i == index)) {
+                index = i;
+                fieldScroll = 0;
+                error.clear();
+            }
+        if (names.empty()) label(font, {list.x, list.y, col, 31}, "No definitions", muted);
+        if (tab != Tab::File) {
+            const float buttonsY = list.y + list.height + 12, half = (col - 5) / 2;
+            if (button(font, {list.x, buttonsY, half, 32}, "Add", click)) {
+                error = addEntry(p, tab);
+                if (error.empty()) {
+                    names = entryNames(p, tab);
+                    index = int(names.size()) - 1;
+                    listScroll = std::max(0, index - visible + 1);
+                    fieldScroll = 0;
+                }
+            }
+            if (button(font, {list.x + half + 5, buttonsY, half, 32}, "Remove", click, false, !names.empty())) {
+                error = removeEntry(p, tab, index);
+                if (error.empty()) {
+                    names = entryNames(p, tab);
+                    index = std::max(0, std::min(index, int(names.size()) - 1));
+                    fieldScroll = 0;
+                }
+            }
+        }
+        Fields fields{font, details, fieldScroll, 0, click, input};
+        if (!names.empty()) properties(fields, p, tab, index);
+        fieldCount = fields.rows;
+        if (fieldCount > visibleFields) {
+            const float scale = details.height / fieldCount;
+            DrawRectangle(int(details.x + details.width + 4), int(details.y + fieldScroll * scale), 3,
+                          std::max(4, int(visibleFields * scale)), accent);
+        }
+        label(font, {x + 10, y + height - 78, width - 20, 28}, error, warning, 14);
+        if (button(font, {x + width - 224, y + height - 45, 98, 32}, "Cancel", click)) done = true;
+        if (button(font, {x + width - 118, y + height - 45, 102, 32}, "Apply", click)) {
+            error = navigationProblem(p);
+            if (error.empty()) { draft.navigation = std::move(p); done = true; }
+        }
+        if (modal) drawInput(font, input, w, h, pressed);
+        EndDrawing();
+        if (done) return;
+    }
+}
+}

@@ -1,6 +1,6 @@
 # EvoBuilder
 
-EvoBuilder is a desktop viewer for GoldSrc BSP version 30 maps and WAD3 textures. It renders world geometry and brush models with either the map's baked RGB lightmaps or full-bright textures.
+EvoBuilder is a desktop viewer and navigation mesh editor for GoldSrc BSP version 30 maps and WAD3 textures. It renders world geometry and brush models with either the map's baked RGB lightmaps or full-bright textures.
 
 ## Open a map
 
@@ -15,6 +15,17 @@ Use **Edit** on the Profile Management screen to change a saved profile's name o
 Left-click a collision-relevant entity or its blue marker to select it. Lights, player starts, location labels, and other non-blocking entities have no selection markers. The bottom panel shows the selected entity's type, name, and targetname. Click it again or click world geometry to clear the selection. **Include in Build** and **Exclude in Build** switch between normal and transparent rendering. `func_plat`, `func_train`, `func_door`, and `func_button` start excluded. A `func_illusionary` starts included when more than half its volume overlaps solid space in world hull 3. EvoBuilder uses the brush bounds when the BSP does not provide a usable brush interior. Build choices last until you close EvoBuilder. The BSP is opened read-only.
 
 Disconnected sections of a `func_illusionary` keep the entity's name and targetname. Each section has its own selection, build toggle, and hull-3 default. Faces that share an edge belong to the same section.
+
+## Generate and edit a navmesh
+
+1. Open **Navigation settings** while creating or editing a profile. Configure mesh types, movement flags, areas, link types, agents and hints. Hull dimensions use GoldSrc units. Each agent selects a mesh, allowed movement flags and area costs. **Apply** updates the draft. **Save & Use** writes it to the profile. Existing profiles start with Half-Life walk and crouch settings.
+2. Open a BSP, set the inclusion of its brushes, then click **Generate Navmesh**. The builder passes world triangles and included brush triangles to the bundled Recast fork. Each configured mesh uses its own radius, standing height, crouch height, step and slope. Select a mesh under **Display mesh** to inspect its colored polygons.
+3. Pick a tool in the right panel. **Test Navmesh** uses click for the start and Shift-click for the end. Its options include agent profiles, straight paths, raycasts, wall distance, nearby polygons and random points. **Create Off-Mesh Links** connects two clicks using the chosen movement type and direction. **Modify Nav Mesh** marks a convex area. Click its last point again to finish, then regenerate to apply it. **Place Nav Hints** places the checked hint types at the clicked point. Shift-click an endpoint, volume interior or hint to remove it with its tool. While a tool is active, Alt-click selects an entity for inclusion or exclusion.
+4. Click **Regenerate Navmesh** after changing the build selection or marked areas. Links, volumes and hints belong to the mesh on which they were created. **Save .nav** writes the built meshes and their annotations to `<mod>/navmeshes/<bsp-name>.nav`. **Load .nav** opens the current map's file using the active profile. Save before changing maps or profiles to keep your work.
+
+The binary layout follows the multi-cache exporter in RecastDemo's `Sample_TempObstacles`, including its BSP-ordered surface table and FastLZ layers. The default profile tag is `TSET`, version 1. Set the tag and version to the values expected by the consumer of this layout. Fresh exports use the 32-bit GoldSrc off-mesh connection record. EvoBuilder also reads 64-bit reference exports and preserves their record width when the file contains links. Older single-header GoldSrc formats require a separate reader.
+
+On maps where unusual brush entity records make the old editor's triangle indices ambiguous, a fresh export stores surface metadata up to the last reliable index. The tile caches still contain the complete generated meshes. Loading an existing reference export preserves its surface table for re-export.
 
 The viewer reads embedded textures directly from the BSP. For external textures it takes WAD filenames from the worldspawn entity, ignoring original drive letters and directory names. Matching is case-insensitive on both platforms. Unresolved textures appear as a grey checkerboard. The sidebar lists unavailable WADs.
 

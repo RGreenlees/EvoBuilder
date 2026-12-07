@@ -74,7 +74,11 @@ std::string lower(std::string s) {
     return s;
 }
 
-using Entity = std::map<std::string, std::string>;
+struct Entity {
+    std::map<std::string, std::string> fields;
+    int propertyCount = 0;
+    bool classnameLast = false;
+};
 std::vector<Entity> readEntities(View data) {
     std::string_view text(reinterpret_cast<const char*>(data.data), data.size);
     std::size_t p = 0;
@@ -103,7 +107,9 @@ std::vector<Entity> readEntities(View data) {
         skip();
         while (p < text.size() && text[p] != '}') {
             auto key = lower(token());
-            entity[key] = token();
+            entity.fields[key] = token();
+            ++entity.propertyCount;
+            entity.classnameLast = key == "classname";
             skip();
         }
         require(p < text.size(), "Incomplete BSP entity block.");
@@ -115,8 +121,8 @@ std::vector<Entity> readEntities(View data) {
 }
 
 std::string field(const Entity& e, const char* name) {
-    auto it = e.find(name);
-    return it == e.end() ? "" : it->second;
+    auto it = e.fields.find(name);
+    return it == e.fields.end() ? "" : it->second;
 }
 
 std::vector<std::string> wadNames(const Entity& world) {
@@ -235,6 +241,7 @@ struct TextureRef {
     bool scrolls = false;
     Liquid liquid = Liquid::none;
     bool tool = false;
+    bool navIllusionary = false;
 };
 
 Liquid liquidTexture(std::string_view name) {
@@ -260,7 +267,8 @@ std::vector<TextureRef> readTextures(View lump, const std::vector<Wad>& wads, Ma
         auto w = mip.u32(16), h = mip.u32(20);
         if (w && h) refs[i] = {0, float(w), float(h), name.rfind("scroll", 0) == 0,
                              liquidTexture(name), name == "null" || name == "nodraw" || name == "skip" ||
-                             name == "clip" || name == "origin" || name == "hint"};
+                             name == "clip" || name == "origin" || name == "hint",
+                             name == "sky" || (!name.empty() && name.front() == '!')};
         if (mip.u32(24) == 0) {
             mip = {};
             for (const auto& wad : wads) {
@@ -347,6 +355,68 @@ Vec3 facePoint(const std::array<View, 15>& lumps, View face, int corner) {
     const auto index = lumps[13].record(std::size_t(face.u32(4)) + corner, 4).i32(0);
     const auto edge = lumps[12].record(index < 0 ? -std::int64_t(index) : index, 4);
     return lumps[3].record(edge.u16(index < 0 ? 2 : 0), 12).xyz(0);
+}
+
+bool hasLegacySurfaceTable(const std::string& type) {
+    constexpr std::string_view classes[]{"func_wall", "func_ladder", "func_seethrough",
+        "func_conveyor", "func_illusionary", "func_water", "func_door", "func_door_rotating",
+        "func_seethroughdoor", "func_button", "func_breakable", "func_train"};
+    return std::find(std::begin(classes), std::end(classes), type) != std::end(classes);
+}
+
+enum class LegacyBrush { included, omitted, ambiguous };
+
+// RecastDemo's BSP importer uses a fixed ten-field entity record. Match the
+// brush names its Windows builds retain on compiled GoldSrc maps without
+// reading past those fields. Longer or unordered records have no stable index.
+LegacyBrush legacyBrush(const Entity& e, const Entity* next, const std::string& type) {
+    if (!hasLegacySurfaceTable(type)) return LegacyBrush::omitted;
+    if (!e.classnameLast || e.propertyCount > 20) return LegacyBrush::ambiguous;
+    if (e.propertyCount <= 10 || !next) return LegacyBrush::included;
+    if (e.propertyCount == 11) return LegacyBrush::omitted;
+    if (type.size() < 12 || next->propertyCount <= e.propertyCount - 11) return LegacyBrush::included;
+    return LegacyBrush::omitted;
+}
+
+// Keep BSP face/fan order even for invisible and excluded brushes. The
+// legacy editor indexes the saved surface table before filtering by type.
+void appendBuildModel(Map& map, const std::array<View, 15>& lumps,
+                      const std::vector<TextureRef>& textures, View model, Vec3 origin,
+                      int entity, const std::vector<int>& sections, bool legacy, bool skipped = false) {
+    constexpr int automatic = 61, illusionary = 62;
+    const auto [first, count] = modelFaces(model, lumps[7]);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto face = lumps[7].record(first + i, 20);
+        const int corners = face.u16(8);
+        require(corners >= 3, "BSP face has too few edges.");
+        if (skipped) {
+            map.build.surfaceTypes.insert(map.build.surfaceTypes.end(), corners - 2, illusionary);
+            continue;
+        }
+        const int owner = sections.empty() ? entity : entity + sections[i];
+        const auto texture = lumps[6].record(face.u16(10), 40).i32(32);
+        const bool ignored = texture >= 0 && std::size_t(texture) < textures.size() && textures[texture].navIllusionary;
+        const int surface = ignored ? illusionary : automatic;
+        const int stored = owner != noEntity && !map.entities[owner].included ? illusionary : surface;
+        const auto normal = lumps[1].record(face.u16(0), 20).xyz(0);
+        const auto point = [&](int j) {
+            const auto p = facePoint(lumps, face, j);
+            return Vec3{p[0]+origin[0], p[2]+origin[2], -p[1]-origin[1]};
+        };
+        auto a = point(0), b = point(1);
+        for (int j = 2; j < corners; ++j) {
+            const auto c = point(j);
+            const Vec3 u{b[0]-a[0], b[1]-a[1], b[2]-a[2]}, v{c[0]-a[0], c[1]-a[1], c[2]-a[2]};
+            const float facing = normal[0]*(u[1]*v[2]-u[2]*v[1]) +
+                normal[2]*(u[2]*v[0]-u[0]*v[2]) - normal[1]*(u[0]*v[1]-u[1]*v[0]);
+            const bool reverse = face.u16(2) ? facing > 0 : facing < 0;
+            BuildTriangle tri{{a, reverse ? c : b, reverse ? b : c}, owner,
+                              legacy ? int(map.build.surfaceTypes.size()) : -1, surface};
+            map.build.triangles.push_back(tri);
+            if (legacy) map.build.surfaceTypes.push_back(stored);
+            b = c;
+        }
+    }
 }
 
 struct BrushSections {
@@ -938,6 +1008,38 @@ struct HullBuilder {
 };
 }
 
+void BuildGeometry::setIncluded(int entity, bool included) {
+    for (const auto& tri : triangles)
+        if (tri.entity == entity && tri.surfaceIndex >= 0)
+            surfaceTypes[tri.surfaceIndex] = included ? tri.defaultSurface : 62;
+}
+
+std::vector<NavTriangle> BuildGeometry::selected(const std::vector<MapEntity>& entities) const {
+    std::vector<NavTriangle> input;
+    input.reserve(triangles.size());
+    for (const auto& tri : triangles) {
+        if (tri.entity != noEntity && !entities[tri.entity].included) continue;
+        input.push_back({tri.vertices, tri.surfaceIndex >= 0 ? surfaceTypes[tri.surfaceIndex] : tri.defaultSurface});
+    }
+    return input;
+}
+
+std::vector<int> BuildGeometry::exportSurfaces(const std::vector<int>& previous) const {
+    if (!firstAmbiguousSurface || previous.size() == surfaceTypes.size()) return surfaceTypes;
+    // Preserve the source file's metadata wherever BSP indices are ambiguous.
+    auto result = previous;
+    if (result.empty()) result.resize(portableSurfaceCount());
+    std::copy_n(surfaceTypes.begin(), portableSurfaceCount(), result.begin());
+    return result;
+}
+
+std::size_t BuildGeometry::applySurfaces(const std::vector<int>& saved) {
+    const auto count = saved.size() == surfaceTypes.size() ? saved.size() : portableSurfaceCount();
+    require(count <= saved.size(), "Navigation surface table is shorter than the BSP surface prefix.");
+    std::copy_n(saved.begin(), count, surfaceTypes.begin());
+    return count;
+}
+
 std::vector<fs::path> listMaps(const fs::path& dir) {
     std::vector<fs::path> paths;
     std::error_code ec;
@@ -969,9 +1071,11 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
     map.maxs = model.xyz(12);
     Geometry geometry{lumps, refs, map, Atlas(map.lightmaps), initialStyles(entities), {}};
     geometry.model(0, {});
+    appendBuildModel(map, lumps, refs, model, {}, noEntity, {}, true);
     std::optional<ClipTree> playerClip;
     std::vector<ClipNode> modelNodes;
-    for (const auto& e : entities) {
+    for (std::size_t entityIndex = 0; entityIndex < entities.size(); ++entityIndex) {
+        const auto& e = entities[entityIndex];
         const auto type = field(e, "classname"), kind = lower(type), brush = field(e, "model");
         if (kind == "worldspawn") continue;
         const auto origin = parseOrigin(e);
@@ -987,10 +1091,20 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
             eye[2] += 28;
             map.spawn = Spawn{eye, yaw};
         }
-        if (isNonBlocking(e, kind)) continue;
         unsigned index = 0;
         if (!brush.empty() && brush.front() == '*') std::istringstream(brush.substr(1)) >> index;
         const bool hasBrush = index > 0 && index < lumps[14].size / 64;
+        const auto* next = entityIndex + 1 < entities.size() ? &entities[entityIndex + 1] : nullptr;
+        const auto membership = legacyBrush(e, next, type);
+        const bool legacy = membership != LegacyBrush::omitted;
+        if (membership == LegacyBrush::ambiguous && hasBrush && !map.build.firstAmbiguousSurface &&
+            modelFaces(lumps[14].record(index, 64), lumps[7]).second)
+            map.build.firstAmbiguousSurface = map.build.surfaceTypes.size();
+        if (isNonBlocking(e, kind)) {
+            if (legacy && hasBrush)
+                appendBuildModel(map, lumps, refs, lumps[14].record(index, 64), origin, noEntity, {}, true, true);
+            continue;
+        }
         if (!hasBrush && !canBlockAsPointEntity(kind)) continue;
         const int id = int(map.entities.size());
         MapEntity entity{type, field(e, "name"), field(e, "targetname")};
@@ -1042,6 +1156,7 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
         } else {
             addSection({brushModel.xyz(0), brushModel.xyz(12)}, true);
         }
+        appendBuildModel(map, lumps, refs, brushModel, origin, id, sections.faceSections, legacy);
         const auto mode = field(e, "rendermode"), amount = field(e, "renderamt");
         int additiveAmount = -1;
         if (mode == "5") {  // GoldSrc kRenderTransAdd

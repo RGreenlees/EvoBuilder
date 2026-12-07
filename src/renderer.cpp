@@ -220,6 +220,20 @@ float Scene::entityOpacity(int id) const {
     return id == noEntity || entities[id].included ? 1.f : excludedOpacity;
 }
 
+std::optional<Vec3> Scene::pickBuildSurface(Ray ray, const BuildGeometry& geometry) const {
+    // The nav tools work in GoldSrc units and can hit included invisible brushes.
+    ray.position = Vector3Scale(ray.position, 64);
+    RayCollision nearest{};
+    const auto point = [](Vec3 p) { return Vector3{p[0], p[1], p[2]}; };
+    for (const auto& tri : geometry.triangles) {
+        if (tri.entity != noEntity && !entities[tri.entity].included) continue;
+        const auto hit = GetRayCollisionTriangle(ray, point(tri.vertices[0]), point(tri.vertices[1]), point(tri.vertices[2]));
+        if (hit.hit && (!nearest.hit || hit.distance < nearest.distance)) nearest = hit;
+    }
+    if (!nearest.hit) return {};
+    return Vec3{nearest.point.x, nearest.point.y, nearest.point.z};
+}
+
 int Scene::pick(Ray ray) const {
     int selected = noEntity;
     float nearest = std::numeric_limits<float>::infinity();
