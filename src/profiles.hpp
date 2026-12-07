@@ -8,6 +8,7 @@
 
 namespace evo {
 inline constexpr int defaultBrightness = 50;
+inline constexpr std::uint32_t disabledMovementFlag = 1u << 31;
 
 using ProfileColor = std::array<unsigned char, 3>;
 

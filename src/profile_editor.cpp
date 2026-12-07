@@ -13,7 +13,26 @@ constexpr Color background{17, 22, 27, 255}, panel{29, 35, 42, 255}, surface{43,
 constexpr Color border{61, 73, 84, 255}, text{230, 236, 240, 255}, muted{157, 172, 184, 255};
 constexpr Color accent{108, 216, 188, 255}, warning{245, 186, 121, 255};
 enum class Tab { File, Flags, Areas, Connections, Meshes, Agents, Hints };
-constexpr const char* tabs[] = {"File", "Flags", "Areas", "Links", "Meshes", "Agents", "Hints"};
+constexpr const char* tabs[] = {"File", "Flags", "Areas", "Off-Mesh Connections", "Meshes", "Agent Profiles", "Hints"};
+
+const NavigationProfile& builtInNavigation() {
+    static const auto defaults = defaultNavigationProfile();
+    return defaults;
+}
+
+bool builtIn(const NavigationProfile& profile, Tab tab, int index) {
+    const auto& defaults = builtInNavigation();
+    if (tab == Tab::Flags)
+        return std::any_of(defaults.flags.begin(), defaults.flags.end(),
+                           [&](const auto& flag) { return flag.mask == profile.flags[index].mask; });
+    if (tab == Tab::Areas)
+        return std::any_of(defaults.areas.begin(), defaults.areas.end(),
+                           [&](const auto& area) { return area.id == profile.areas[index].id; });
+    if (tab == Tab::Connections)
+        return std::any_of(defaults.connections.begin(), defaults.connections.end(),
+                           [&](const auto& connection) { return connection.id == profile.connections[index].id; });
+    return false;
+}
 
 void label(Font font, Rectangle r, const std::string& value, Color color, int size = 16) {
     BeginScissorMode(int(r.x), int(r.y), int(r.width), int(r.height));
@@ -21,10 +40,11 @@ void label(Font font, Rectangle r, const std::string& value, Color color, int si
     EndScissorMode();
 }
 bool over(Rectangle r) { return CheckCollisionPointRec(GetMousePosition(), r); }
-bool button(Font font, Rectangle r, const std::string& title, bool click, bool selected = false, bool enabled = true) {
+bool button(Font font, Rectangle r, const std::string& title, bool click, bool selected = false, bool enabled = true,
+            int size = 16) {
     DrawRectangleRec(r, enabled && over(r) ? border : surface);
     if (selected) DrawRectangleLinesEx(r, 1, accent);
-    label(font, r, title, enabled ? text : muted);
+    label(font, r, title, enabled ? text : muted, size);
     return enabled && click && over(r);
 }
 
@@ -51,6 +71,34 @@ struct Input {
     std::string title, value, error;
     std::function<bool(const std::string&)> store;
     bool replace = true;
+};
+
+struct Dropdown {
+    Rectangle anchor{};
+    std::vector<std::string> options;
+    std::function<void(int)> select;
+    int selected = 0, scroll = 0;
+
+    void draw(Font font, int height, bool click) {
+        constexpr int rowHeight = 28;
+        const int count = std::min(8, int(options.size()));
+        const float popupHeight = float(count * rowHeight);
+        const float below = anchor.y + anchor.height;
+        const float top = below + popupHeight <= height - 10 ? below : anchor.y - popupHeight;
+        Rectangle popup{anchor.x, top, anchor.width, popupHeight};
+        if (IsKeyPressed(KEY_ESCAPE) || (click && !over(popup))) { *this = {}; return; }
+        if (over(popup))
+            scroll = std::clamp(scroll - int(std::round(GetMouseWheelMove())), 0, int(options.size()) - count);
+        DrawRectangleLinesEx({popup.x - 1, popup.y - 1, popup.width + 2, popup.height + 2}, 1, accent);
+        for (int i = 0; i < count; ++i) {
+            Rectangle choice{popup.x, popup.y + i * rowHeight, popup.width, rowHeight};
+            if (button(font, choice, options[scroll + i], click, selected == scroll + i)) {
+                select(scroll + i);
+                *this = {};
+                return;
+            }
+        }
+    }
 };
 
 void drawInput(Font font, Input& input, int width, int height, bool click) {
@@ -112,18 +160,91 @@ struct Fields {
     int scroll, rows = 0;
     bool click;
     Input& input;
+    Dropdown& dropdown;
+    float*& draggingCost;
+    bool locked = false;
 
-    bool row(const std::string& title, const std::string& value, bool editable = true, const ProfileColor* rgb = nullptr) {
+    Rectangle next() {
         const float y = bounds.y + (rows++ - scroll) * 34;
-        if (y < bounds.y || y + 31 > bounds.y + bounds.height) return false;
-        const float split = std::min(205.f, bounds.width * 0.48f);
-        label(font, {bounds.x, y, split - 4, 31}, title, muted);
-        Rectangle cell{bounds.x + split, y, bounds.width - split, 31};
+        if (y < bounds.y || y + 31 > bounds.y + bounds.height) return {};
+        return {bounds.x, y, bounds.width, 31};
+    }
+    Rectangle field(const std::string& title) {
+        const auto row = next();
+        if (!row.width) return {};
+        const float split = std::min(215.f, bounds.width * 0.48f);
+        label(font, {row.x, row.y, split - 4, row.height}, title, muted, 14);
+        return {row.x + split, row.y, row.width - split, row.height};
+    }
+    bool row(const std::string& title, const std::string& value, bool editable = true, const ProfileColor* rgb = nullptr) {
+        const auto cell = field(title);
+        if (!cell.width) return false;
         bool pressed = false;
-        if (editable) pressed = button(font, cell, value, click);
+        if (editable && !locked) pressed = button(font, cell, value, click);
         else label(font, cell, value, text);
-        if (rgb) DrawRectangle(int(cell.x + cell.width - 30), int(y + 6), 19, 19, {(*rgb)[0], (*rgb)[1], (*rgb)[2], 255});
+        if (rgb) DrawRectangle(int(cell.x + cell.width - 30), int(cell.y + 6), 19, 19, {(*rgb)[0], (*rgb)[1], (*rgb)[2], 255});
         return pressed;
+    }
+    bool toggle(const std::string& title, bool value) {
+        const auto cell = field(title);
+        if (!cell.width) return value;
+        const Rectangle control{cell.x, cell.y, cell.height, cell.height};
+        if (!locked && over(control)) {
+            DrawRectangleRec(control, surface);
+            if (click) value = !value;
+        }
+        const int x = int(control.x + control.width / 2), y = int(control.y + control.height / 2);
+        DrawCircleLines(x, y, 6, locked ? muted : accent);
+        if (value) DrawCircle(x, y, 3, locked ? muted : accent);
+        return value;
+    }
+    template<class T, class Key>
+    void pick(const char* title, const std::vector<T>& entries, Key T::* key, Key& value) {
+        auto cell = field(title);
+        if (!cell.width) return;
+        auto match = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.*key == value; });
+        const bool available = !entries.empty();
+        const auto caption = match == entries.end() ? "Choose..." : match->name;
+        if (locked) {
+            label(font, cell, caption, text);
+            return;
+        }
+        if (button(font, cell, caption, click, false, available)) {
+            dropdown = {};
+            dropdown.anchor = cell;
+            dropdown.selected = match == entries.end() ? -1 : int(match - entries.begin());
+            for (const auto& entry : entries) dropdown.options.push_back(entry.name);
+            dropdown.scroll = std::max(0, dropdown.selected - 7);
+            dropdown.select = [&entries, key, &value](int index) { value = entries[index].*key; };
+        }
+        if (available) label(font, {cell.x + cell.width - 24, cell.y, 24, cell.height}, "v", muted, 14);
+    }
+    void heading(const char* title) {
+        auto r = next();
+        if (!r.width) return;
+        DrawRectangle(int(r.x), int(r.y), int(r.width), 1, border);
+        label(font, r, title, text);
+    }
+    void costSlider(const std::string& title, float& cost) {
+        auto cell = field(title);
+        if (!cell.width) return;
+        const float start = cell.x + 8, end = cell.x + cell.width - 43;
+        const int y = int(cell.y + cell.height / 2);
+        if (click && over(cell)) draggingCost = &cost;
+        if (draggingCost == &cost) {
+            const auto position = std::clamp((GetMousePosition().x - start) / (end - start), 0.f, 1.f);
+            cost = (1 + std::round(position * 199)) / 10;
+        } else if (!input.store && !dropdown.select && over(cell)) {
+            const int step = int(IsKeyPressed(KEY_RIGHT) || IsKeyPressedRepeat(KEY_RIGHT)) -
+                             int(IsKeyPressed(KEY_LEFT) || IsKeyPressedRepeat(KEY_LEFT));
+            if (step) cost = std::clamp(int(std::lround(cost * 10)) + step, 1, 200) / 10.f;
+        }
+        DrawRectangle(int(start), y - 2, int(end - start), 4, border);
+        const auto x = start + (cost - 0.1f) / 19.9f * (end - start);
+        DrawCircle(int(x), y, 5, accent);
+        char value[16];
+        std::snprintf(value, sizeof(value), "%.1f", double(cost));
+        label(font, {end + 2, cell.y, 44, cell.height}, value, text, 14);
     }
     void stringField(const std::string& title, std::string& value) {
         if (row(title, value))
@@ -146,10 +267,6 @@ struct Fields {
                 return true;
             }};
     }
-    void flagFields(const NavigationProfile& p, uint32_t& mask) {
-        for (const auto& flag : p.flags)
-            if (row(flag.name, mask & flag.mask ? "Enabled" : "Disabled")) mask ^= flag.mask;
-    }
     template<class T> void names(T& entry) {
         stringField("Name", entry.name);
         stringField("Technical name", entry.technicalName);
@@ -157,6 +274,7 @@ struct Fields {
 };
 
 void properties(Fields& fields, NavigationProfile& p, Tab tab, int index) {
+    fields.locked = builtIn(p, tab, index);
     switch (tab) {
     case Tab::File:
         fields.stringField("File magic", p.magic);
@@ -167,7 +285,7 @@ void properties(Fields& fields, NavigationProfile& p, Tab tab, int index) {
         fields.names(f);
         fields.row("Flag mask", std::to_string(f.mask), false);
         fields.colorField(f.color);
-        if (fields.row("Teleport", f.teleport ? "Yes" : "No")) f.teleport = !f.teleport;
+        f.teleport = fields.toggle("Is Teleport Movement?", f.teleport);
         break;
     }
     case Tab::Areas: {
@@ -175,17 +293,15 @@ void properties(Fields& fields, NavigationProfile& p, Tab tab, int index) {
         fields.names(a);
         fields.row("Area ID", std::to_string(a.id), false);
         fields.colorField(a.color);
-        fields.flagFields(p, a.flags);
+        fields.pick("Movement flag", p.flags, &FlagDefinition::mask, a.flags);
         break;
     }
     case Tab::Connections: {
         auto& c = p.connections[index];
         fields.stringField("Name", c.name);
         fields.row("Connection ID", std::to_string(c.id), false);
-        auto selected = std::find_if(p.areas.begin(), p.areas.end(), [&](const auto& a) { return a.id == c.area; });
-        if (fields.row("Area", selected->name + "  >"))
-            c.area = p.areas[(size_t(selected - p.areas.begin()) + 1) % p.areas.size()].id;
-        fields.flagFields(p, c.flags);
+        fields.pick("Area", p.areas, &AreaDefinition::id, c.area);
+        fields.pick("Movement flag", p.flags, &FlagDefinition::mask, c.flags);
         break;
     }
     case Tab::Meshes: {
@@ -202,8 +318,14 @@ void properties(Fields& fields, NavigationProfile& p, Tab tab, int index) {
         auto& a = p.agents[index];
         fields.names(a);
         if (fields.row("Mesh type", p.meshes[a.mesh].name + "  >")) a.mesh = (a.mesh + 1) % int(p.meshes.size());
-        fields.flagFields(p, a.flags);
-        for (const auto& area : p.areas) fields.numericField(area.name + " cost", a.costs[area.id]);
+        fields.heading("Movement capabilities");
+        for (const auto& flag : p.flags) {
+            if (flag.mask == disabledMovementFlag) continue;
+            if (fields.toggle(flag.name, (a.flags & flag.mask) != 0)) a.flags |= flag.mask;
+            else a.flags &= ~flag.mask;
+        }
+        fields.heading("Area costs");
+        for (const auto& area : p.areas) fields.costSlider(area.name, a.costs[area.id]);
         break;
     }
     case Tab::Hints: {
@@ -231,13 +353,15 @@ std::vector<std::string> entryNames(const NavigationProfile& p, Tab tab) {
     }
     return names;
 }
-template<class T> uint32_t nextMask(const std::vector<T>& list) {
-    uint32_t used = 0;
+template<class T> uint32_t nextMask(const std::vector<T>& list, uint32_t used = 0) {
     for (const auto& x : list) used |= x.mask;
     return ~used & (used + 1);
 }
-template<class T> int nextId(const std::vector<T>& list, int id) {
-    while (std::any_of(list.begin(), list.end(), [id](const auto& x) { return x.id == id; })) ++id;
+template<class T> int nextId(const std::vector<T>& list, int id, const std::vector<T>& reserved = {}) {
+    const auto contains = [&](const auto& entries) {
+        return std::any_of(entries.begin(), entries.end(), [&](const auto& x) { return x.id == id; });
+    };
+    while (contains(list) || contains(reserved)) ++id;
     return id;
 }
 template<class T> std::string newTechnicalName(const std::vector<T>& entries, const char* prefix) {
@@ -251,20 +375,26 @@ std::string addEntry(NavigationProfile& p, Tab tab) {
     switch (tab) {
     case Tab::File: break;
     case Tab::Flags: {
-        auto mask = nextMask(p.flags);
+        uint32_t reserved = 0;
+        for (const auto& flag : builtInNavigation().flags) reserved |= flag.mask;
+        auto mask = nextMask(p.flags, reserved);
         if (!mask) return "All 32 movement flag bits are in use.";
         p.flags.push_back({mask, "New flag", newTechnicalName(p.flags, "NAV_FLAG_"), {180, 180, 180}});
         break;
     }
     case Tab::Areas: {
-        auto id = nextId(p.areas, 1);
+        auto id = nextId(p.areas, 1, builtInNavigation().areas);
         if (id > 60) return "All area IDs are in use.";
         p.areas.push_back({id, "New area", newTechnicalName(p.areas, "NAV_AREA_"), walk->flags, {180, 180, 180}});
         break;
     }
-    case Tab::Connections:
-        p.connections.push_back({nextId(p.connections, 0), "New connection", 1, walk->flags});
+    case Tab::Connections: {
+        const auto flag = std::find_if(p.flags.begin(), p.flags.end(), [](const auto& f) { return f.mask == 1; });
+        if (p.flags.empty()) return "Add a movement flag first.";
+        p.connections.push_back({nextId(p.connections, 0, builtInNavigation().connections), "New connection", 1,
+                                 flag == p.flags.end() ? p.flags.front().mask : flag->mask});
         break;
+    }
     case Tab::Meshes: {
         if (p.meshes.size() == 8) return "All eight mesh types are in use.";
         MeshType m;
@@ -293,6 +423,7 @@ std::string addEntry(NavigationProfile& p, Tab tab) {
 
 // Reject removals that would silently change another definition's meaning.
 std::string removeEntry(NavigationProfile& p, Tab tab, int index) {
+    if (builtIn(p, tab, index)) return "Built-in navigation definitions are read-only.";
     switch (tab) {
     case Tab::File: break;
     case Tab::Flags: {
@@ -306,7 +437,6 @@ std::string removeEntry(NavigationProfile& p, Tab tab, int index) {
     }
     case Tab::Areas: {
         const int id = p.areas[index].id;
-        if (id == 1 || id == 2) return "The builder requires the walk and crouch areas.";
         if (std::any_of(p.connections.begin(), p.connections.end(), [id](const auto& c) { return c.area == id; }))
             return "Change the links that use this area first.";
         p.areas.erase(p.areas.begin() + index);
@@ -335,6 +465,8 @@ void editNavigationProfile(Profile& draft, Font font) {
     Tab tab = Tab::File;
     int index = 0, listScroll = 0, fieldScroll = 0, fieldCount = 0;
     Input input;
+    Dropdown dropdown;
+    float* draggingCost = nullptr;
     std::string error;
     while (!WindowShouldClose()) {
         const int w = GetScreenWidth(), h = GetScreenHeight();
@@ -343,21 +475,31 @@ void editNavigationProfile(Profile& draft, Font font) {
         const float col = std::min(236.f, width * .29f);
         const Rectangle list{x + 15, y + 124, col, height - 255};
         const Rectangle details{x + 31 + col, list.y, width - col - 48, height - 206};
-        const bool modal = bool(input.store);
+        const bool editingText = bool(input.store), choosing = bool(dropdown.select);
+        const bool modal = editingText || choosing;
         const bool pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT), click = pressed && !modal;
+        if (modal || pressed || !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) draggingCost = nullptr;
         if (!modal && IsKeyPressed(KEY_ESCAPE)) return;
         bool done = false;
         BeginDrawing();
         ClearBackground(background);
         DrawRectangle(int(x), int(y), int(width), int(height), panel);
         label(font, {x + 10, y + 9, width - 30, 42}, "Navigation profile", text, 26);
-        const float tabWidth = (width - 30) / 7;
+        float tabWidths[7], totalTabWidth = 0;
         for (int i = 0; i < 7; ++i) {
-            if (button(font, {x + 15 + i * tabWidth, y + 64, tabWidth - 3, 34}, tabs[i], click, tab == Tab(i))) {
+            tabWidths[i] = MeasureTextEx(font, tabs[i], 14, 0.5f).x + 24;
+            totalTabWidth += tabWidths[i];
+        }
+        const float extraWidth = (width - 30 - totalTabWidth) / 7;
+        float tabX = x + 15;
+        for (int i = 0; i < 7; ++i) {
+            const float tabWidth = tabWidths[i] + extraWidth;
+            if (button(font, {tabX, y + 64, tabWidth - 3, 34}, tabs[i], click, tab == Tab(i), true, 14)) {
                 tab = Tab(i);
                 index = listScroll = fieldScroll = fieldCount = 0;
                 error.clear();
             }
+            tabX += tabWidth;
         }
         auto names = entryNames(p, tab);
         const int visible = std::max(1, int(list.height / 34));
@@ -385,7 +527,8 @@ void editNavigationProfile(Profile& draft, Font font) {
                     fieldScroll = 0;
                 }
             }
-            if (button(font, {list.x + half + 5, buttonsY, half, 32}, "Remove", click, false, !names.empty())) {
+            if (button(font, {list.x + half + 5, buttonsY, half, 32}, "Remove", click, false,
+                       !names.empty() && !builtIn(p, tab, index))) {
                 error = removeEntry(p, tab, index);
                 if (error.empty()) {
                     names = entryNames(p, tab);
@@ -394,7 +537,7 @@ void editNavigationProfile(Profile& draft, Font font) {
                 }
             }
         }
-        Fields fields{font, details, fieldScroll, 0, click, input};
+        Fields fields{font, details, fieldScroll, 0, click, input, dropdown, draggingCost};
         if (!names.empty()) properties(fields, p, tab, index);
         fieldCount = fields.rows;
         if (fieldCount > visibleFields) {
@@ -408,7 +551,8 @@ void editNavigationProfile(Profile& draft, Font font) {
             error = navigationProblem(p);
             if (error.empty()) { draft.navigation = std::move(p); done = true; }
         }
-        if (modal) drawInput(font, input, w, h, pressed);
+        if (editingText) drawInput(font, input, w, h, pressed);
+        if (dropdown.select) dropdown.draw(font, h, pressed && choosing);
         EndDrawing();
         if (done) return;
     }

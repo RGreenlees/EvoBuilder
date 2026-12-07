@@ -217,12 +217,19 @@ NavigationProfile decodeNavigation(const YAML::Node& yaml) {
     for (const auto& n : yaml["flags"])
         nav.flags.push_back({n["mask"].as<uint32_t>(), n["name"].as<std::string>(),
                              n["technical_name"].as<std::string>(), decodeColor(n["color"]), n["teleport"].as<bool>()});
+    const auto walk = std::find_if(nav.flags.begin(), nav.flags.end(), [](const auto& flag) { return flag.mask == 1; });
+    const auto readMovementFlag = [&](const YAML::Node& field) {
+        const auto mask = field.as<uint32_t>();
+        if (mask) return mask & (0u - mask);
+        if (walk != nav.flags.end()) return walk->mask;
+        return nav.flags.empty() ? 0u : nav.flags.front().mask;
+    };
     for (const auto& n : yaml["areas"])
         nav.areas.push_back({n["id"].as<int>(), n["name"].as<std::string>(), n["technical_name"].as<std::string>(),
-                             n["flags"].as<uint32_t>(), decodeColor(n["color"])});
+                             readMovementFlag(n["flags"]), decodeColor(n["color"])});
     for (const auto& n : yaml["connections"])
         nav.connections.push_back({n["id"].as<int>(), n["name"].as<std::string>(),
-                                   n["area"].as<int>(), n["flags"].as<uint32_t>()});
+                                   n["area"].as<int>(), readMovementFlag(n["flags"])});
     for (const auto& n : yaml["meshes"])
         nav.meshes.push_back({n["name"].as<std::string>(), n["technical_name"].as<std::string>(),
                               n["radius"].as<float>(), n["standing_height"].as<float>(), n["crouching_height"].as<float>(),
@@ -232,13 +239,15 @@ NavigationProfile decodeNavigation(const YAML::Node& yaml) {
         agent.name = n["name"].as<std::string>();
         agent.technicalName = n["technical_name"].as<std::string>();
         agent.mesh = n["mesh"].as<int>();
-        agent.flags = n["flags"].as<uint32_t>();
+        agent.flags = n["flags"].as<uint32_t>() & ~disabledMovementFlag;
         const auto costs = n["costs"];
         if (!costs.IsMap()) throw YAML::BadConversion(costs.Mark());
         for (const auto& pair : costs) {
             const auto id = pair.first.as<int>();
             if (id < 0 || size_t(id) >= agent.costs.size()) throw YAML::BadConversion(costs.Mark());
-            agent.costs[id] = pair.second.as<float>();
+            const auto cost = pair.second.as<float>();
+            agent.costs[id] = std::isfinite(cost) && cost > 0
+                ? std::round(std::clamp(cost, 0.1f, 20.f) * 10) / 10 : cost;
         }
         nav.agents.push_back(std::move(agent));
     }
@@ -262,7 +271,7 @@ bool singleBit(uint32_t mask) { return mask && (mask & (mask - 1)) == 0; }
 NavigationProfile defaultNavigationProfile() {
     NavigationProfile p;
     p.flags = {
-        {1u << 31, "Disabled", "NAV_FLAG_DISABLED", {8, 8, 8}},
+        {disabledMovementFlag, "Disabled", "NAV_FLAG_DISABLED", {8, 8, 8}},
         {1, "Walk", "NAV_FLAG_WALK", {0, 192, 255}}, {2, "Crouch", "NAV_FLAG_CROUCH", {9, 130, 150}},
         {4, "Jump", "NAV_FLAG_JUMP", {200, 200, 0}}, {8, "Ladder", "NAV_FLAG_LADDER", {64, 64, 255}},
         {16, "Fall", "NAV_FLAG_FALL", {255, 64, 64}}, {32, "Platform", "NAV_FLAG_PLATFORM", {255, 32, 255}},
@@ -301,13 +310,14 @@ std::string navigationProblem(const NavigationProfile& p) {
     std::set<int> areas, connections;
     for (const auto& a : p.areas) {
         if (a.id < 1 || a.id > 60 || !areas.insert(a.id).second) return "Area IDs must be unique and between 1 and 60.";
-        if (a.flags & ~knownFlags) return a.name + " uses an undefined movement flag.";
+        if (!singleBit(a.flags) || (a.flags & ~knownFlags)) return a.name + " needs one defined movement flag.";
     }
     if (!areas.count(1) || !areas.count(2)) return "The builder needs area IDs 1 (walk) and 2 (crouch).";
     for (const auto& c : p.connections) {
         if (c.name.find_first_not_of(" \t\r\n") == std::string::npos) return "Enter a name for each connection type.";
         if (c.id < 0 || !connections.insert(c.id).second) return "Connection IDs must be unique and nonnegative.";
-        if (!areas.count(c.area) || (c.flags & ~knownFlags)) return c.name + " uses an undefined area or flag.";
+        if (!areas.count(c.area)) return c.name + " uses an undefined area.";
+        if (!singleBit(c.flags) || (c.flags & ~knownFlags)) return c.name + " needs one defined movement flag.";
     }
     for (const auto& m : p.meshes) {
         if (!std::isfinite(m.radius) || !std::isfinite(m.standingHeight) || !std::isfinite(m.crouchingHeight) ||
@@ -320,9 +330,10 @@ std::string navigationProblem(const NavigationProfile& p) {
     }
     for (const auto& a : p.agents) {
         if (a.mesh < 0 || size_t(a.mesh) >= p.meshes.size()) return a.name + " needs a valid mesh type.";
-        if (a.flags & ~knownFlags) return a.name + " uses an undefined movement flag.";
+        if (a.flags & (~knownFlags | disabledMovementFlag)) return a.name + " uses an unavailable movement flag.";
         for (float cost : a.costs)
-            if (!std::isfinite(cost) || cost <= 0) return a.name + " needs positive, finite area costs.";
+            if (!std::isfinite(cost) || cost < 0.1f || cost > 20.f)
+                return a.name + " needs area costs between 0.1 and 20.";
     }
     uint32_t hints = 0;
     for (const auto& h : p.hints) {
