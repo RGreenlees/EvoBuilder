@@ -147,7 +147,7 @@ std::optional<evo::Profile> chooseProfile(const fs::path& directory, const fs::p
         const Rectangle secondary{card.x + 416, card.y + 401, 80, 34};
         const Rectangle primary{card.x + 506, card.y + 401, 154, 34};
         const auto row = [&](int i) {
-            return Rectangle{list.x, list.y + i * rowHeight, list.width, rowHeight - 3};
+            return Rectangle{list.x, list.y + i * rowHeight, list.width, static_cast<float>(rowHeight - 3)};
         };
         const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 
