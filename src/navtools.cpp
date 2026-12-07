@@ -1,4 +1,5 @@
 #include "navtools.hpp"
+#include "renderer.hpp"
 
 #include <DetourCommon.h>
 #include <DetourTileCache.h>
@@ -291,7 +292,8 @@ void NavTools::click(const Vec3& hit, bool shift, Navigation& nav, const Navigat
 
 const char* NavTools::help() const {
     if (tool == NavTool::Test) return "Click to set start. Shift-click to set end.";
-    if (tool == NavTool::Links) return linkStart ? "Click to set the connection end." : "Click to start a link. Shift-click an endpoint to delete.";
+    if (tool == NavTool::Links) return linkStart ? "Click the navmesh to set the connection end." :
+        "Click the navmesh to start a link. Shift-click an endpoint to delete.";
     if (tool == NavTool::Hints) return "Select hint types and click to place. Shift-click to delete.";
     if (tool == NavTool::Volumes) return points.empty() ? "Click to start a shape. Shift-click inside to delete." :
         "Click to add points. Click the last red point again to finish.";
@@ -445,18 +447,18 @@ void vertex(const float* p, float lift) {
 }
 void setColor(Color c) { rlColor4ub(c.r,c.g,c.b,c.a); }
 
+const float* detailVertex(const dtMeshTile& tile, const dtPoly& poly, const dtPolyDetail& detail, int index) {
+    return index < poly.vertCount ? tile.verts + 3*poly.verts[index] :
+        tile.detailVerts + 3*(detail.vertBase + index - poly.vertCount);
+}
+
 void emitDetail(const dtMeshTile& tile, const dtPoly& poly, Color c, float lift) {
     if (poly.getType() != DT_POLYTYPE_GROUND) return;
     const auto& detail = tile.detailMeshes[&poly-tile.polys];
     setColor(c);
     for (int j=0; j<detail.triCount; ++j) {
         const auto* tri = tile.detailTris + (detail.triBase+j)*4;
-        for (int k=0;k<3;++k) {
-            int v = tri[k];
-            const float* pos = v < poly.vertCount ? tile.verts+3*poly.verts[v] :
-                tile.detailVerts + 3*(detail.vertBase+v-poly.vertCount);
-            vertex(pos,lift);
-        }
+        for (int k=0;k<3;++k) vertex(detailVertex(tile,poly,detail,tri[k]),lift);
     }
 }
 
@@ -633,6 +635,32 @@ void NavTools::drawTest(const dtNavMesh& mesh, const dtNavMeshQuery& q, const Na
     }
     for (const auto& point : randomPoints) DrawSphereEx(world(point,1),.035f,3,6,{220,32,16,210});
     if (randomAround && !randomPoints.empty() && start) ring(*start,.6f,type.radius*30,{220,32,16,192});
+}
+
+std::optional<Vec3> pickNavmeshSurface(Ray ray, const dtNavMesh* mesh) {
+    if (!mesh) return {};
+    ray.position = Vector3Scale(ray.position, 64);
+    RayCollision nearest{};
+    const auto point = [](const float* p) { return Vector3{p[0], p[1], p[2]}; };
+    for (int i = 0; i < mesh->getMaxTiles(); ++i) {
+        const auto* tile = mesh->getTile(i);
+        if (!tile || !tile->header) continue;
+        for (int j = 0; j < tile->header->polyCount; ++j) {
+            const auto& poly = tile->polys[j];
+            if (poly.getType() != DT_POLYTYPE_GROUND) continue;
+            const auto& detail = tile->detailMeshes[j];
+            for (int k = 0; k < detail.triCount; ++k) {
+                const auto* tri = tile->detailTris + (detail.triBase + k) * 4;
+                const auto a = point(detailVertex(*tile, poly, detail, tri[0]));
+                const auto b = point(detailVertex(*tile, poly, detail, tri[1]));
+                const auto c = point(detailVertex(*tile, poly, detail, tri[2]));
+                const auto hit = hitFrontFace(ray, a, b, c);
+                if (hit.hit && (!nearest.hit || hit.distance < nearest.distance)) nearest = hit;
+            }
+        }
+    }
+    if (!nearest.hit) return {};
+    return Vec3{nearest.point.x, nearest.point.y, nearest.point.z};
 }
 
 void NavTools::draw3D(Navigation& nav, const NavigationProfile& p, int index, bool showMesh) {

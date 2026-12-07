@@ -220,6 +220,12 @@ float Scene::entityOpacity(int id) const {
     return id == noEntity || entities[id].included ? 1.f : excludedOpacity;
 }
 
+RayCollision hitFrontFace(Ray ray, Vector3 a, Vector3 b, Vector3 c) {
+    const auto normal = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
+    if (Vector3DotProduct(ray.direction, normal) >= 0.f) return {};
+    return GetRayCollisionTriangle(ray, a, b, c);
+}
+
 std::optional<Vec3> Scene::pickBuildSurface(Ray ray, const BuildGeometry& geometry) const {
     // The nav tools work in GoldSrc units and can hit included invisible brushes.
     ray.position = Vector3Scale(ray.position, 64);
@@ -227,7 +233,7 @@ std::optional<Vec3> Scene::pickBuildSurface(Ray ray, const BuildGeometry& geomet
     const auto point = [](Vec3 p) { return Vector3{p[0], p[1], p[2]}; };
     for (const auto& tri : geometry.triangles) {
         if (tri.entity != noEntity && !entities[tri.entity].included) continue;
-        const auto hit = GetRayCollisionTriangle(ray, point(tri.vertices[0]), point(tri.vertices[1]), point(tri.vertices[2]));
+        const auto hit = hitFrontFace(ray, point(tri.vertices[0]), point(tri.vertices[1]), point(tri.vertices[2]));
         if (hit.hit && (!nearest.hit || hit.distance < nearest.distance)) nearest = hit;
     }
     if (!nearest.hit) return {};
@@ -244,18 +250,16 @@ int Scene::pick(Ray ray) const {
             selected = entity;
         }
     };
-    const auto testMesh = [&](const Batch& batch, bool twoSided) {
+    const auto testMesh = [&](const Batch& batch) {
         const auto* v = batch.mesh.vertices;
         for (int i = 0; i < batch.mesh.triangleCount; ++i, v += 9) {
             const Vector3 a{v[0], v[1], v[2]}, b{v[3], v[4], v[5]}, c{v[6], v[7], v[8]};
-            if (twoSided || Vector3DotProduct(ray.direction,
-                    Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a))) < 0.f)
-                consider(GetRayCollisionTriangle(ray, a, b, c), batch.entity);
+            consider(hitFrontFace(ray, a, b, c), batch.entity);
         }
     };
     // World hits compete for the nearest distance without returning a selectable entity.
-    for (const auto& batch : batches) testMesh(batch, false);
-    for (const auto& liquid : liquids) testMesh(liquid.surface, true);
+    for (const auto& batch : batches) testMesh(batch);
+    for (const auto& liquid : liquids) testMesh(liquid.surface);
     constexpr Vector3 markerHalf{markerSize / 2, markerSize / 2, markerSize / 2};
     for (int id = 0; id < int(entities.size()); ++id) {
         if (const auto& marker = entities[id].marker) {

@@ -627,10 +627,15 @@ void viewer() {
                 const auto ray = GetScreenToWorldRayEx(mouse, camera.view(), viewWidth, h);
                 if (activeTool != evo::NavTool::None && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)) {
                     selectedEntity = evo::noEntity;
-                    if (const auto hit = scene->pickBuildSurface(ray, geometry)) {
+                    const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+                    auto hit = activeTool == evo::NavTool::Links
+                        ? evo::pickNavmeshSurface(ray, nav.mesh(meshIndex))
+                        : scene->pickBuildSurface(ray, geometry);
+                    // Older links can have detached endpoints. Allow deleting them from the BSP surface.
+                    if (!hit && shift && activeTool == evo::NavTool::Links) hit = scene->pickBuildSurface(ray, geometry);
+                    if (hit) {
                         try {
-                            tools.click(*hit, IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT),
-                                        nav, profile->navigation, meshIndex);
+                            tools.click(*hit, shift, nav, profile->navigation, meshIndex);
                         } catch (const std::exception& e) {
                             navFailed = true;
                             navStatus = e.what();

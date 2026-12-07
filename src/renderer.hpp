@@ -5,6 +5,7 @@
 
 namespace evo {
 Vector3 renderPoint(const Vec3& point);
+RayCollision hitFrontFace(Ray ray, Vector3 a, Vector3 b, Vector3 c);
 
 class Scene {
 public:
