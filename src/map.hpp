@@ -68,6 +68,7 @@ struct BuildGeometry {
 };
 
 struct Map {
+    std::uint64_t bspFingerprint = 0;
     BuildGeometry build;
     std::vector<Pixels> textures;  // Index zero is the shared checkerboard.
     std::vector<Pixels> lightmaps;

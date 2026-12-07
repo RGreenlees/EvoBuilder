@@ -344,7 +344,7 @@ void viewer() {
     std::string navStatus;
     bool navFailed = false;
     int selectedEntity = evo::noEntity;
-    std::map<fs::path, std::map<int, bool>> buildChoices;
+    std::uint64_t bspFingerprint = 0;
     std::string error, failedFile;
     std::size_t faces = 0, missingTextures = 0;
     std::vector<std::string> missingWads;
@@ -377,14 +377,25 @@ void viewer() {
                 tri.defaultSurface == 62) continue;
             included[tri.entity] = std::max(included[tri.entity], int(geometry.surfaceTypes[tri.surfaceIndex] != 62));
         }
+        const auto& preferences = profile->choicesFor(maps[selected].filename().u8string(), bspFingerprint);
+        bool selectionDiffers = false;
         for (int id = 0; id < int(included.size()); ++id) {
-            if (included[id] < 0) continue;
-            scene->setIncluded(id, included[id] != 0);
-            buildChoices[maps[selected]][id] = included[id] != 0;
+            const auto preference = preferences.find(id);
+            if (preference != preferences.end()) {
+                const bool keep = preference->second;
+                if (included[id] >= 0 && keep != (included[id] != 0)) {
+                    geometry.setIncluded(id, keep);
+                    selectionDiffers = true;
+                }
+                scene->setIncluded(id, keep);
+            } else if (included[id] >= 0) {
+                scene->setIncluded(id, included[id] != 0);
+            }
         }
         if (activeTool == evo::NavTool::None) activeTool = evo::NavTool::Test;
         resetTools();
         navStatus = "Loaded " + navFile.filename().u8string();
+        if (selectionDiffers) navStatus += ". Regenerate to apply saved entity choices.";
     };
 
     auto persistBrightness = [&] {
@@ -419,12 +430,11 @@ void viewer() {
         try {
             const auto& modDirectory = profile->modDirectory;
             auto map = evo::loadMap(maps[index], modDirectory, modDirectory.parent_path() / "valve");
-            if (const auto choices = buildChoices.find(maps[index]); choices != buildChoices.end()) {
-                for (auto [id, included] : choices->second)
-                    if (id < int(map.entities.size())) {
-                        map.entities[id].included = included;
-                        map.build.setIncluded(id, included);
-                    }
+            const auto& choices = profile->choicesFor(maps[index].filename().u8string(), map.bspFingerprint);
+            for (auto [id, included] : choices) {
+                if (id < 0 || id >= int(map.entities.size())) continue;
+                map.entities[id].included = included;
+                map.build.setIncluded(id, included);
             }
             auto next = std::make_unique<evo::Scene>();
             next->upload(map);
@@ -435,6 +445,7 @@ void viewer() {
             missingWads = std::move(map.missingWads);
             scene = std::move(next);
             geometry = std::move(map.build);
+            bspFingerprint = map.bspFingerprint;
             nav.clear();
             builtSurfaces.clear();
             activeTool = evo::NavTool::None;
@@ -598,12 +609,16 @@ void viewer() {
             if (selectedEntity != evo::noEntity && hover(selectionPanel)) {
                 if (hover(buildToggle)) {
                     const bool include = !scene->entity(selectedEntity).included;
-                    buildChoices[maps[selected]][selectedEntity] = include;
-                    scene->setIncluded(selectedEntity, include);
-                    geometry.setIncluded(selectedEntity, include);
-                    if (nav.meshCount()) {
-                        navStatus = "Build selection changed. Regenerate to apply.";
+                    try {
+                        evo::saveProfileBuildChoice(*profile, maps[selected].filename().u8string(), bspFingerprint,
+                                                    selectedEntity, include);
+                        scene->setIncluded(selectedEntity, include);
+                        geometry.setIncluded(selectedEntity, include);
+                        navStatus = nav.meshCount() ? "Build selection saved. Regenerate to apply." : "Build selection saved.";
                         navFailed = false;
+                    } catch (const std::exception& e) {
+                        navStatus = "Could not save build selection. " + std::string(e.what());
+                        navFailed = true;
                     }
                 }
             } else {

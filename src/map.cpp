@@ -1067,6 +1067,12 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
     auto lumps = bspLumps(bytes);
     auto entities = readEntities(lumps[0]);
     Map map;
+    // Entity indices are stable for the same BSP bytes.
+    map.bspFingerprint = 14695981039346656037ull;
+    for (auto byte : bytes) {
+        map.bspFingerprint ^= byte;
+        map.bspFingerprint *= 1099511628211ull;
+    }
     auto world = std::find_if(entities.begin(), entities.end(), [](const Entity& e) {
         return lower(field(e, "classname")) == "worldspawn";
     });
