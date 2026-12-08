@@ -25,8 +25,8 @@ public:
     void drawHull();
 
 private:
-    struct Batch { Mesh mesh; int texture, page, additiveAmount, entity; float scrollRate; Vector3 center{}; };
-    struct LiquidBatch { Batch surface; float opacity, rippleSpeed; };
+    struct Batch { Mesh mesh; int texture, page, additiveAmount, entity; float scrollRate; Vector3 center{}; bool ignoreTextureAlpha = false; };
+    struct LiquidBatch { Batch surface; std::optional<float> opacity; float rippleSpeed; };
     struct TranslucentBatch { const Batch* surface; float opacity, rippleSpeed, depth; bool twoSided; };
     float entityOpacity(int id) const;
     Material material{};
@@ -43,5 +43,6 @@ private:
     int scrollLocation = -1;
     int timeLocation = -1;
     int rippleLocation = -1;
+    int ignoreTextureAlphaLocation = -1;
 };
 }

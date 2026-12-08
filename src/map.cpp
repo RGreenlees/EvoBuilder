@@ -394,6 +394,7 @@ void appendBuildModel(Map& map, const std::array<View, 15>& lumps,
                       const std::vector<TextureRef>& textures, View model, Vec3 origin,
                       int entity, const std::vector<int>& sections, bool legacy, bool skipped = false) {
     constexpr int automatic = 61, illusionary = 62;
+    const bool brushWater = entity != noEntity && lower(map.entities[entity].type) == "func_water";
     const auto [first, count] = modelFaces(model, lumps[7]);
     for (std::size_t i = 0; i < count; ++i) {
         const auto face = lumps[7].record(first + i, 20);
@@ -405,7 +406,8 @@ void appendBuildModel(Map& map, const std::array<View, 15>& lumps,
         }
         const int owner = sections.empty() ? entity : entity + sections[i];
         const auto texture = lumps[6].record(face.u16(10), 40).i32(32);
-        const bool ignored = texture >= 0 && std::size_t(texture) < textures.size() && textures[texture].navIllusionary;
+        const bool ignored = texture >= 0 && std::size_t(texture) < textures.size() &&
+            textures[texture].navIllusionary && !(brushWater && textures[texture].liquid != Liquid::none);
         const int surface = ignored ? illusionary : automatic;
         const int stored = owner != noEntity && !map.entities[owner].included ? illusionary : surface;
         const auto normal = lumps[1].record(face.u16(0), 20).xyz(0);
@@ -513,7 +515,7 @@ struct Geometry {
         if (liquid != Liquid::none && brushOpacity == 0) return;
         if (!ref.id) missing.insert(texture);
         const int blend = ref.id ? additiveAmount : -1;
-        if (!ref.id || blend >= 0) liquid = Liquid::none;
+        if (brushLiquid == Liquid::none && (!ref.id || blend >= 0)) liquid = Liquid::none;
         const float scrollRate = ref.id && ref.scrolls ? -conveyorSpeed / ref.width : 0.f;
         int count = f.u16(8);
         require(count >= 3, "BSP face has too few edges.");
@@ -571,7 +573,8 @@ struct Geometry {
             float opacity = liquid == Liquid::lava ? 0.88f : liquid == Liquid::slime ? 0.72f : 0.55f;
             if (brushOpacity >= 0) opacity = brushOpacity / 255.f;
             float speed = liquid == Liquid::water ? 1.f : 0.65f;
-            map.liquids.push_back({ref.id, page, entity, opacity, speed, {}});
+            map.liquids.push_back({ref.id, page, entity,
+                                   brushLiquid == Liquid::none ? std::optional<float>(opacity) : std::nullopt, speed, {}});
             return map.liquids.back().vertices;
         }();
         for (int j = 1; j + 1 < count; ++j)
@@ -601,7 +604,7 @@ Vec3 parseOrigin(const Entity& entity) {
 
 bool includedByDefault(const std::string& type) {
     return type != "func_illusionary" && type != "func_plat" && type != "func_train" &&
-           type != "func_door" && type != "func_button";
+           type != "func_door" && type != "func_button" && type != "func_water";
 }
 
 bool isTriggerVolume(const std::string& type) {
@@ -1116,7 +1119,8 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
         if (membership == LegacyBrush::ambiguous && hasBrush && !map.build.firstAmbiguousSurface &&
             modelFaces(lumps[14].record(index, 64), lumps[7]).second)
             map.build.firstAmbiguousSurface = map.build.surfaceTypes.size();
-        if (isNonBlocking(e, kind)) {
+        const bool brushWater = kind == "func_water";
+        if (!brushWater && isNonBlocking(e, kind)) {
             if (legacy && hasBrush)
                 appendBuildModel(map, lumps, refs, lumps[14].record(index, 64), origin, noEntity, {}, true, true);
             continue;
@@ -1173,6 +1177,12 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
             addSection({brushModel.xyz(0), brushModel.xyz(12)}, true);
         }
         appendBuildModel(map, lumps, refs, brushModel, origin, id, sections.faceSections, legacy);
+        if (brushWater) {
+            const int skin = entityInt(e, "skin");
+            const auto liquid = skin == -5 ? Liquid::lava : skin == -4 ? Liquid::slime : Liquid::water;
+            geometry.model(index, origin, -1, 0.f, liquid, -1, id, sections.faceSections);
+            continue;
+        }
         const auto mode = field(e, "rendermode"), amount = field(e, "renderamt");
         int additiveAmount = -1;
         if (mode == "5") {  // GoldSrc kRenderTransAdd
@@ -1187,17 +1197,12 @@ Map loadMap(const fs::path& path, const fs::path& wadRoot, const fs::path& baseW
                 std::istringstream(field(e, "speed")) >> speed;
                 if (!std::isfinite(speed) || speed == 0.f) speed = 100.f;
             }
-            Liquid brushLiquid = Liquid::none;
-            if (kind == "func_water") {
-                auto skin = field(e, "skin");
-                brushLiquid = skin == "-5" ? Liquid::lava : skin == "-4" ? Liquid::slime : Liquid::water;
-            }
             int opacity = -1;
             if (mode == "2") {
                 int value = 0;
                 if (std::istringstream(amount) >> value) opacity = std::clamp(value, 0, 255);
             }
-            geometry.model(index, origin, additiveAmount, speed, brushLiquid, opacity, id, sections.faceSections);
+            geometry.model(index, origin, additiveAmount, speed, Liquid::none, opacity, id, sections.faceSections);
         }
     }
     // Separate co-located markers so each can be picked individually.

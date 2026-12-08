@@ -38,6 +38,7 @@ uniform float opacity;
 uniform float scrollOffset;
 uniform float time;
 uniform float rippleSpeed;
+uniform int ignoreTextureAlpha;
 out vec4 color;
 void main() {
     vec2 sampleUV = uv + vec2(scrollOffset, 0.0);
@@ -50,7 +51,7 @@ void main() {
         shimmer += 0.10 * wave.x * wave.y;
     }
     vec4 texel = texture(texture0, sampleUV);
-    if (texel.a < 0.5) discard;
+    if (ignoreTextureAlpha == 0 && texel.a < 0.5) discard;
     vec3 light = baked != 0 ? texture(lightmap, lightUV).rgb : vec3(1.0);
     vec3 rgb = min(texel.rgb * light * shimmer, vec3(1.0));
     if (brightness > 0.5) rgb = mix(rgb, sqrt(rgb), 2.0 * brightness - 1.0);
@@ -175,6 +176,7 @@ void Scene::upload(const Map& map) {
     scrollLocation = GetShaderLocation(material.shader, "scrollOffset");
     timeLocation = GetShaderLocation(material.shader, "time");
     rippleLocation = GetShaderLocation(material.shader, "rippleSpeed");
+    ignoreTextureAlphaLocation = GetShaderLocation(material.shader, "ignoreTextureAlpha");
     textures.reserve(map.textures.size());
     lightmaps.reserve(map.lightmaps.size());
     for (const auto& image : map.textures) textures.push_back(uploadPixels(image, false));
@@ -212,6 +214,7 @@ void Scene::upload(const Map& map) {
     for (const auto& liquid : map.liquids) {
         liquids.push_back({{{}, liquid.texture, liquid.lightmap, -1, liquid.entity, 0.f},
                            liquid.opacity, liquid.rippleSpeed});
+        liquids.back().surface.ignoreTextureAlpha = !liquid.opacity.has_value();
         uploadMesh(liquids.back().surface, liquid.vertices);
     }
 }
@@ -298,6 +301,8 @@ void Scene::draw(bool baked, float bakedBrightness, const Camera3D& camera) {
         SetShaderValue(material.shader, opacityLocation, &opacity, SHADER_UNIFORM_FLOAT);
         SetShaderValue(material.shader, scrollLocation, &offset, SHADER_UNIFORM_FLOAT);
         SetShaderValue(material.shader, rippleLocation, &rippleSpeed, SHADER_UNIFORM_FLOAT);
+        const int ignoreTextureAlpha = batch.ignoreTextureAlpha;
+        SetShaderValue(material.shader, ignoreTextureAlphaLocation, &ignoreTextureAlpha, SHADER_UNIFORM_INT);
         material.maps[MATERIAL_MAP_DIFFUSE].texture = textures[batch.texture];
         material.maps[MATERIAL_MAP_SPECULAR].texture = lightmaps[batch.page];
         DrawMesh(batch.mesh, material, MatrixIdentity());
@@ -314,6 +319,16 @@ void Scene::draw(bool baked, float bakedBrightness, const Camera3D& camera) {
         if (opacity == 1.f) drawBatch(batch, opacity);
         else queue(batch, opacity, 0.f, false);
     }
+    for (const auto& liquid : liquids) {
+        const float opacity = entityOpacity(liquid.surface.entity);
+        if (!liquid.opacity && opacity == 1.f) {
+            rlDisableBackfaceCulling();
+            drawBatch(liquid.surface, opacity, liquid.rippleSpeed);
+            rlEnableBackfaceCulling();
+        } else {
+            queue(liquid.surface, liquid.opacity.value_or(1.f) * opacity, liquid.rippleSpeed, true);
+        }
+    }
     for (const auto& entity : entities)
         if (entity.included && entity.marker)
             DrawCubeWiresV(renderPoint(*entity.marker), markerDimensions, markerColor);
@@ -327,8 +342,6 @@ void Scene::draw(bool baked, float bakedBrightness, const Camera3D& camera) {
             drawBatch(batch, batch.additiveAmount / 255.f * entityOpacity(batch.entity));
     EndBlendMode();
 
-    for (const auto& liquid : liquids)
-        queue(liquid.surface, liquid.opacity * entityOpacity(liquid.surface.entity), liquid.rippleSpeed, true);
     std::stable_sort(translucent.begin(), translucent.end(), [](const auto& a, const auto& b) {
         return a.depth > b.depth;
     });

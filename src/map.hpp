@@ -33,7 +33,8 @@ using SurfaceBatch = std::tuple<int, int, int, float, int>;  // Texture, lightma
 
 struct LiquidFace {
     int texture, lightmap, entity;
-    float opacity, rippleSpeed;
+    std::optional<float> opacity; // func_water follows the entity's build selection.
+    float rippleSpeed;
     std::vector<Vertex> vertices;
 };
 

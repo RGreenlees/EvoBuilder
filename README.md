@@ -29,7 +29,7 @@ On maps where unusual brush entity records make the old editor's triangle indice
 
 The viewer reads embedded textures directly from the BSP. For external textures it takes WAD filenames from the worldspawn entity, ignoring original drive letters and directory names. Matching is case-insensitive on both platforms. Unresolved textures appear as a grey checkerboard. The sidebar lists unavailable WADs.
 
-Map surfaces are visible from the front. Water, slime, and lava are visible from both sides and use animated surface ripples and transparency. Liquid brushes with a texture render amount use the map's authored opacity.
+Map surfaces are visible from the front. Water, slime, and lava render from both sides with animated ripples. `func_water` brushes start excluded and use the same transparency as other excluded entities. Including one in the build makes it opaque, regardless of its in-game render settings.
 
 Hold the right mouse button in the viewport to look around and fly. Use **WASD** to move, **Q/E** to descend or ascend, and **Shift** to fly faster. Press **R** to return to the starting view. Maps with a recognized player spawn open at eye level. Other maps open in an overview.
 
