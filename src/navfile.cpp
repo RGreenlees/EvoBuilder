@@ -30,6 +30,16 @@ struct SetHeader {
 struct TileHeader { std::uint32_t ref; int size; };
 struct DiskVolume { std::uint32_t mesh; float points[36], hmin, hmax; int count, area; };
 struct DiskHint { std::uint32_t mesh, type; float point[3]; };
+// EvoBuilder editing data follows the entire legacy payload. Consumers of the
+// legacy offsets and counts finish before reaching this header.
+constexpr std::uint32_t buildSettingsMagic = 0x53425645; // "EVBS" on disk
+constexpr std::uint32_t buildSettingsVersion = 1;
+struct BuildSettingsHeader {
+    std::uint32_t magic, version;
+    std::uint64_t fingerprint;
+    std::uint32_t entityCount, markCount;
+};
+struct DiskSurfaceMark { std::uint32_t triangle, area; };
 struct LinkFields {
     float start[3], end[3], radius;
     std::uint16_t poly, padding;
@@ -43,6 +53,7 @@ static_assert(sizeof(int) == 4 && sizeof(float) == 4 && std::numeric_limits<floa
 static_assert(sizeof(ExportHeader) == 56 && sizeof(SetHeader) == 124 && sizeof(TileHeader) == 8);
 static_assert(sizeof(dtNavMeshParams) == 28 && sizeof(dtTileCacheParams) == 60);
 static_assert(sizeof(DiskVolume) == 164 && sizeof(DiskHint) == 20 && sizeof(LinkFields) == 72);
+static_assert(sizeof(BuildSettingsHeader) == 24 && sizeof(DiskSurfaceMark) == 8);
 static_assert(offsetof(dtOffMeshConnection, next) == 72);
 static_assert(sizeof(dtOffMeshConnection) == (sizeof(void*) == 8 ? 88 : 84));
 
@@ -109,6 +120,50 @@ struct Writer {
         temporary.clear();
     }
 };
+
+void writeBuildSettings(Writer& out, const NavBuildSettings& settings) {
+    const auto entities = static_cast<std::uint32_t>(checkedSize(settings.entities.size()));
+    const auto marks = static_cast<std::uint32_t>(checkedSize(settings.surfaceMarks.size()));
+    checkedSize(out.position() + static_cast<std::int64_t>(sizeof(BuildSettingsHeader)) +
+                entities + static_cast<std::int64_t>(marks) * static_cast<std::int64_t>(sizeof(DiskSurfaceMark)));
+    require(std::all_of(settings.entities.begin(), settings.entities.end(), [](auto included) { return included <= 1; }),
+            "Invalid entity inclusion setting.");
+    out.write(BuildSettingsHeader{buildSettingsMagic, buildSettingsVersion, settings.bspFingerprint, entities, marks});
+    out.bytes(settings.entities.data(), entities);
+    for (const auto& [triangle, area] : settings.surfaceMarks) {
+        require(triangle <= std::numeric_limits<std::uint32_t>::max() && area >= 1 && area <= unwalkableAreaId,
+                "Invalid triangle area marking.");
+        out.write(DiskSurfaceMark{static_cast<std::uint32_t>(triangle), static_cast<std::uint32_t>(area)});
+    }
+}
+
+std::optional<NavBuildSettings> readBuildSettings(Reader& in) {
+    const auto remaining = in.size - in.position();
+    if (!remaining) return {};
+    require(remaining >= static_cast<int>(sizeof(BuildSettingsHeader)), "Truncated navigation build settings.");
+    const auto header = in.read<BuildSettingsHeader>();
+    require(header.magic == buildSettingsMagic, "Unrecognized data after the navigation mesh.");
+    require(header.version == buildSettingsVersion, "Unsupported navigation build settings version.");
+    const auto expected = static_cast<std::uint64_t>(sizeof(BuildSettingsHeader)) + header.entityCount +
+                          static_cast<std::uint64_t>(header.markCount) * sizeof(DiskSurfaceMark);
+    require(expected == static_cast<std::uint64_t>(remaining), "Invalid navigation build settings length.");
+    NavBuildSettings settings;
+    settings.bspFingerprint = header.fingerprint;
+    settings.entities.resize(header.entityCount);
+    in.bytes(settings.entities.data(), header.entityCount);
+    require(std::all_of(settings.entities.begin(), settings.entities.end(), [](auto included) { return included <= 1; }),
+            "Invalid entity inclusion setting.");
+    auto nextTriangle = std::uint64_t{0};
+    for (std::uint32_t i = 0; i < header.markCount; ++i) {
+        const auto mark = in.read<DiskSurfaceMark>();
+        require(mark.triangle >= nextTriangle && mark.area >= 1 && mark.area <= unwalkableAreaId,
+                "Invalid triangle area marking.");
+        settings.surfaceMarks.emplace_hint(settings.surfaceMarks.end(), mark.triangle, mark.area);
+        nextTriangle = static_cast<std::uint64_t>(mark.triangle) + 1;
+    }
+    return settings;
+}
+
 Vec3 point(const float* p) { return {p[0], p[1], p[2]}; }
 
 void writeLink(Writer& out, const RuntimeMesh& runtime, const RuntimeMesh::Connection& c, int stride) {
@@ -195,7 +250,8 @@ void readTiles(Reader& in, const SetHeader& set, RuntimeMesh& runtime) {
 }
 }
 
-void Navigation::save(const std::filesystem::path& path, const std::vector<int>& surfaces) const {
+void Navigation::save(const std::filesystem::path& path, const std::vector<int>& surfaces,
+                      const NavBuildSettings* settings) const {
     using namespace navdetail;
     require(meshCount() > 0, "Build or load a navigation mesh before saving.");
     Writer out(path);
@@ -246,11 +302,12 @@ void Navigation::save(const std::filesystem::path& path, const std::vector<int>&
         out.patch(header.meshOffsets[i], set);
     }
     out.patch(0, header);
+    if (settings) writeBuildSettings(out, *settings);
     out.finish(path);
 }
 
 void Navigation::load(const std::filesystem::path& path, std::vector<int>& surfaces, const NavigationProfile& profile,
-                      std::optional<std::size_t> minimumSurfaceCount) {
+                      std::optional<std::size_t> minimumSurfaceCount, std::optional<NavBuildSettings>* settings) {
     using namespace navdetail;
     Reader in(path);
     const auto header = in.read<ExportHeader>();
@@ -276,12 +333,13 @@ void Navigation::load(const std::filesystem::path& path, std::vector<int>& surfa
     for (int i = 0; i < header.meshCount; ++i) {
         require(in.position() == header.meshOffsets[i], "Invalid navigation mesh offset.");
         const auto set = in.read<SetHeader>();
-        const int end = i + 1 == header.meshCount ? in.size : header.meshOffsets[i + 1];
+        const auto end = static_cast<std::int64_t>(set.hintOffset) +
+                         static_cast<std::int64_t>(set.hintCount) * static_cast<std::int64_t>(sizeof(DiskHint));
         require(set.magic == header.magic && set.version == header.version && in.position() <= set.linkOffset &&
                 set.linkOffset <= set.volumeOffset && set.volumeOffset <= set.hintOffset && set.hintOffset <= end &&
                 end <= in.size && set.volumeCount >= 0 && set.hintCount >= 0 &&
                 set.hintOffset - set.volumeOffset == static_cast<std::int64_t>(set.volumeCount) * sizeof(DiskVolume) &&
-                end - set.hintOffset == static_cast<std::int64_t>(set.hintCount) * sizeof(DiskHint),
+                (i + 1 == header.meshCount || end == header.meshOffsets[i + 1]),
                 "Invalid navigation mesh section offsets or counts.");
         checkParams(set);
         const auto linkBytes = set.volumeOffset - set.linkOffset;
@@ -321,6 +379,8 @@ void Navigation::load(const std::filesystem::path& path, std::vector<int>& surfa
         }
         result->meshes.push_back(std::move(runtime));
     }
+    auto loadedSettings = readBuildSettings(in);
+    if (settings) settings->swap(loadedSettings);
     surfaces.swap(loadedSurfaces);
     state.swap(result);
 }

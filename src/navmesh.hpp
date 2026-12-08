@@ -2,6 +2,7 @@
 
 #include "map.hpp"
 
+#include <map>
 #include <memory>
 
 class dtNavMesh;
@@ -33,6 +34,12 @@ struct NavEdits {
     std::vector<NavHint> hints;
 };
 
+struct NavBuildSettings {
+    std::uint64_t bspFingerprint = 0;
+    std::vector<std::uint8_t> entities;
+    std::map<std::size_t, int> surfaceMarks;
+};
+
 class Navigation {
 public:
     Navigation();
@@ -44,8 +51,10 @@ public:
     void build(const std::vector<NavTriangle>& triangles, const NavigationProfile& profile);
     // surfaceTypes has one entry per triangle in the original BSP import order.
     void load(const std::filesystem::path& path, std::vector<int>& surfaceTypes, const NavigationProfile& profile,
-              std::optional<std::size_t> minimumSurfaceCount = {});
-    void save(const std::filesystem::path& path, const std::vector<int>& surfaceTypes) const;
+              std::optional<std::size_t> minimumSurfaceCount = {},
+              std::optional<NavBuildSettings>* settings = nullptr);
+    void save(const std::filesystem::path& path, const std::vector<int>& surfaceTypes,
+              const NavBuildSettings* settings = nullptr) const;
 
     int meshCount() const;
     dtNavMesh* mesh(int index) const;

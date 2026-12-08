@@ -11,6 +11,7 @@
 
 namespace evo {
 using Vec3 = std::array<float, 3>;
+struct NavigationProfile;
 
 struct Pixels {
     int width = 0, height = 0;
@@ -48,12 +49,14 @@ struct MapEntity {
 struct NavTriangle {
     std::array<Vec3, 3> vertices;  // Unscaled Recast coordinates.
     int surface = 61;
+    int markedArea = 0; // Applied after walkability checks.
 };
 
 struct BuildTriangle {
     std::array<Vec3, 3> vertices;  // Unscaled Recast coordinates.
     // surfaceIndex is -1 for geometry outside RecastDemo's BSP surface table.
     int entity, surfaceIndex, defaultSurface;
+    int markedArea = 0;
 };
 
 struct BuildGeometry {
@@ -63,7 +66,8 @@ struct BuildGeometry {
     std::optional<std::size_t> firstAmbiguousSurface;
     std::size_t portableSurfaceCount() const { return firstAmbiguousSurface.value_or(surfaceTypes.size()); }
     void setIncluded(int entity, bool included);
-    std::vector<NavTriangle> selected(const std::vector<MapEntity>& entities) const;
+    std::vector<NavTriangle> selected(const std::vector<MapEntity>& entities,
+                                      const NavigationProfile* profile = nullptr) const;
     std::vector<int> exportSurfaces(const std::vector<int>& previous) const;
     std::size_t applySurfaces(const std::vector<int>& saved);
 };

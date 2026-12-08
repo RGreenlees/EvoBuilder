@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "profiles.hpp"
 #include <raymath.h>
 #include <rlgl.h>
 #include <algorithm>
@@ -91,6 +92,47 @@ void main() {
 }
 )";
 
+constexpr const char* markingVertexShader = R"(
+#version 330
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec4 vertexColor;
+uniform mat4 mvp;
+out vec3 position;
+noperspective out vec3 barycentric;
+flat out vec4 tint;
+void main() {
+    position = vertexPosition;
+    barycentric = vec3(vertexTexCoord, 1.0 - vertexTexCoord.x - vertexTexCoord.y);
+    tint = vertexColor;
+    gl_Position = mvp * vec4(position, 1.0);
+}
+)";
+
+constexpr const char* markingFragmentShader = R"(
+#version 330
+in vec3 position;
+noperspective in vec3 barycentric;
+flat in vec4 tint;
+out vec4 color;
+void main() {
+    // Use the surface's dominant projection. Render units are 64 GoldSrc units.
+    vec3 normal = abs(normalize(cross(dFdx(position), dFdy(position))));
+    vec2 grid = 2.0 * (normal.x >= max(normal.y, normal.z) ? position.yz :
+                       normal.y >= normal.z ? position.xz : position.xy);
+    float checker = mod(floor(grid.x) + floor(grid.y), 2.0);
+    float gridFade = 1.0 - smoothstep(0.2, 0.6, max(fwidth(grid.x), fwidth(grid.y)));
+    vec3 fill = vec3(0.52 + (checker - 0.5) * 0.12 * gridFade);
+    fill = mix(fill, tint.rgb, 0.72 * step(0.5, tint.a));
+    fill *= 0.84 + 0.15 * normal.y + 0.06 * normal.x;
+
+    vec3 edgeDistance = barycentric / max(fwidth(barycentric), vec3(0.00001));
+    float edge = min(edgeDistance.x, min(edgeDistance.y, edgeDistance.z));
+    if (tint.a == 0.0) discard;
+    color = vec4(mix(vec3(0.18), fill, smoothstep(0.40, 1.55, edge)), 1.0);
+}
+)";
+
 Texture2D uploadPixels(const Pixels& pixels, bool lightmap) {
     Image image{const_cast<std::uint8_t*>(pixels.rgba.data()), pixels.width, pixels.height,
                 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
@@ -111,7 +153,9 @@ Scene::~Scene() {
     for (auto& batch : batches) UnloadMesh(batch.mesh);
     for (auto& liquid : liquids) UnloadMesh(liquid.surface.mesh);
     UnloadMesh(hullMesh);
+    UnloadMesh(markingMesh);
     if (hullMaterial.maps) UnloadMaterial(hullMaterial);
+    if (markingMaterial.maps) UnloadMaterial(markingMaterial);
     for (auto t : textures) UnloadTexture(t);
     for (auto t : lightmaps) UnloadTexture(t);
     if (material.maps) {
@@ -220,7 +264,82 @@ void Scene::upload(const Map& map) {
 }
 
 float Scene::entityOpacity(int id) const {
-    return id == noEntity || entities[id].included ? 1.f : excludedOpacity;
+    return includesBuildEntity(id) ? 1.f : excludedOpacity;
+}
+
+bool Scene::includesBuildEntity(int id) const {
+    return id == noEntity || entities[id].included;
+}
+
+void Scene::drawMarkedSurfaces(const BuildGeometry& geometry, const NavigationProfile& profile) {
+    if (geometry.triangles.empty()) return;
+    if (!markingMaterial.maps) {
+        markingMaterial = LoadMaterialDefault();
+        if (!markingMaterial.maps) throw std::bad_alloc();
+    }
+    if (markingMaterial.shader.id == rlGetShaderIdDefault()) {
+        markingMaterial.shader = LoadShaderFromMemory(markingVertexShader, markingFragmentShader);
+        if (markingMaterial.shader.id == rlGetShaderIdDefault() || !IsShaderValid(markingMaterial.shader))
+            throw std::runtime_error("Could not initialize the surface marking shader.");
+    }
+
+    const auto& triangles = geometry.triangles;
+    if (triangles.size() > std::numeric_limits<int>::max() / (9 * sizeof(float)))
+        throw std::runtime_error("Too many triangles to display in surface marking mode.");
+    const bool rebuild = !markingMesh.vaoId || markingSource != triangles.data() ||
+        static_cast<std::size_t>(markingMesh.triangleCount) != triangles.size();
+    if (rebuild) {
+        UnloadMesh(markingMesh);
+        markingMesh = {};
+        markingMesh.triangleCount = static_cast<int>(triangles.size());
+        markingMesh.vertexCount = markingMesh.triangleCount * 3;
+        markingMesh.vertices = static_cast<float*>(MemAlloc(markingMesh.vertexCount * 3 * sizeof(float)));
+        markingMesh.texcoords = static_cast<float*>(MemAlloc(markingMesh.vertexCount * 2 * sizeof(float)));
+        markingMesh.colors = static_cast<unsigned char*>(MemAlloc(markingMesh.vertexCount * 4));
+        if (!markingMesh.vertices || !markingMesh.texcoords || !markingMesh.colors) throw std::bad_alloc();
+        constexpr std::array<std::array<float, 2>, 3> barycentric{{{1, 0}, {0, 1}, {0, 0}}};
+        for (std::size_t i = 0; i < triangles.size(); ++i) {
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto vertex = i * 3 + j;
+                const auto& point = triangles[i].vertices[j];
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    markingMesh.vertices[vertex * 3 + axis] = point[axis] / 64;
+                std::copy(barycentric[j].begin(), barycentric[j].end(), markingMesh.texcoords + vertex * 2);
+            }
+        }
+    }
+
+    // Alpha distinguishes excluded, clear, and painted triangles in one draw.
+    using Tint = std::array<unsigned char, 4>;
+    constexpr Tint clear{0, 0, 0, 1}, hidden{};
+    std::array<Tint, 64> palette;
+    palette.fill(clear);
+    palette[unwalkableAreaId] = {10, 10, 10, 255};
+    for (const auto& area : profile.areas)
+        if (area.id > 0 && area.id < static_cast<int>(palette.size()))
+            palette[area.id] = {area.color[0], area.color[1], area.color[2], 255};
+    bool colorsChanged = false;
+    for (std::size_t i = 0; i < triangles.size(); ++i) {
+        const auto& triangle = triangles[i];
+        const int area = triangle.markedArea;
+        const auto& color = !includesBuildEntity(triangle.entity) ? hidden :
+            area > 0 && area < static_cast<int>(palette.size()) ? palette[area] : clear;
+        auto* vertices = markingMesh.colors + i * 12;
+        if (rebuild || !std::equal(color.begin(), color.end(), vertices)) {
+            for (int corner = 0; corner < 3; ++corner) std::copy(color.begin(), color.end(), vertices + corner * 4);
+            colorsChanged = true;
+        }
+    }
+    if (rebuild) {
+        UploadMesh(&markingMesh, true);
+        if (!markingMesh.vaoId) throw std::runtime_error("Could not upload triangles for surface marking.");
+        markingSource = triangles.data();
+    } else if (colorsChanged) {
+        constexpr int colorBuffer = 3;
+        UpdateMeshBuffer(markingMesh, colorBuffer, markingMesh.colors, markingMesh.vertexCount * 4, 0);
+    }
+    rlEnableBackfaceCulling();
+    DrawMesh(markingMesh, markingMaterial, MatrixIdentity());
 }
 
 RayCollision hitFrontFace(Ray ray, Vector3 a, Vector3 b, Vector3 c) {
@@ -229,18 +348,28 @@ RayCollision hitFrontFace(Ray ray, Vector3 a, Vector3 b, Vector3 c) {
     return GetRayCollisionTriangle(ray, a, b, c);
 }
 
-std::optional<Vec3> Scene::pickBuildSurface(Ray ray, const BuildGeometry& geometry) const {
+std::optional<BuildSurfaceHit> Scene::pickBuildTriangle(Ray ray, const BuildGeometry& geometry) const {
     // The nav tools work in GoldSrc units and can hit included invisible brushes.
     ray.position = Vector3Scale(ray.position, 64);
     RayCollision nearest{};
     const auto point = [](Vec3 p) { return Vector3{p[0], p[1], p[2]}; };
-    for (const auto& tri : geometry.triangles) {
-        if (tri.entity != noEntity && !entities[tri.entity].included) continue;
+    std::size_t triangle = 0;
+    for (std::size_t i = 0; i < geometry.triangles.size(); ++i) {
+        const auto& tri = geometry.triangles[i];
+        if (!includesBuildEntity(tri.entity)) continue;
         const auto hit = hitFrontFace(ray, point(tri.vertices[0]), point(tri.vertices[1]), point(tri.vertices[2]));
-        if (hit.hit && (!nearest.hit || hit.distance < nearest.distance)) nearest = hit;
+        if (hit.hit && (!nearest.hit || hit.distance < nearest.distance)) {
+            nearest = hit;
+            triangle = i;
+        }
     }
     if (!nearest.hit) return {};
-    return Vec3{nearest.point.x, nearest.point.y, nearest.point.z};
+    return BuildSurfaceHit{{nearest.point.x, nearest.point.y, nearest.point.z}, triangle};
+}
+
+std::optional<Vec3> Scene::pickBuildSurface(Ray ray, const BuildGeometry& geometry) const {
+    const auto hit = pickBuildTriangle(ray, geometry);
+    return hit ? std::optional<Vec3>(hit->point) : std::nullopt;
 }
 
 int Scene::pick(Ray ray) const {

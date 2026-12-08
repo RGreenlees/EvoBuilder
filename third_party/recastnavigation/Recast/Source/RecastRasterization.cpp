@@ -105,7 +105,8 @@ static void freeSpan(rcHeightfield& heightfield, rcSpan* span)
 static bool addSpan(rcHeightfield& heightfield,
                     const int x, const int z,
                     const unsigned short min, const unsigned short max,
-                    const unsigned char areaID, const int flagMergeThreshold)
+                    const unsigned char areaID, const int flagMergeThreshold,
+                    const unsigned char paintedArea = 0)
 {
 	// Create the new span.
 	rcSpan* newSpan = allocSpan(heightfield);
@@ -116,6 +117,7 @@ static bool addSpan(rcHeightfield& heightfield,
 	newSpan->smin = min;
 	newSpan->smax = max;
 	newSpan->area = areaID;
+	newSpan->paintedArea = paintedArea;
 	newSpan->next = NULL;
 	
 	const int columnIndex = x + z * heightfield.width;
@@ -147,6 +149,13 @@ static bool addSpan(rcHeightfield& heightfield,
 			if (currentSpan->smax > newSpan->smax)
 			{
 				newSpan->smax = currentSpan->smax;
+				newSpan->paintedArea = currentSpan->paintedArea;
+			}
+			else if (currentSpan->smax == newSpan->smax)
+			{
+				// EvoBuilder: paint is carried by the top surface. Resolve voxel ties
+				// independently of rasterization order and favor explicit paint.
+				newSpan->paintedArea = rcMax(newSpan->paintedArea, currentSpan->paintedArea);
 			}
 			
 			// Merge flags.
@@ -307,7 +316,7 @@ static bool rasterizeTri(const float* v0, const float* v1, const float* v2,
                          const unsigned char areaID, rcHeightfield& heightfield,
                          const float* heightfieldBBMin, const float* heightfieldBBMax,
                          const float cellSize, const float inverseCellSize, const float inverseCellHeight,
-                         const int flagMergeThreshold)
+                         const int flagMergeThreshold, const unsigned char paintedArea = 0)
 {
 	// Calculate the bounding box of the triangle.
 	float triBBMin[3];
@@ -444,7 +453,7 @@ static bool rasterizeTri(const float* v0, const float* v1, const float* v2,
 			unsigned short spanMinCellIndex = (unsigned short)rcClamp((int)floorf(spanMin * inverseCellHeight), 0, RC_SPAN_MAX_HEIGHT);
 			unsigned short spanMaxCellIndex = (unsigned short)rcClamp((int)ceilf(spanMax * inverseCellHeight), (int)spanMinCellIndex + 1, RC_SPAN_MAX_HEIGHT);
 
-			if (!addSpan(heightfield, x, z, spanMinCellIndex, spanMaxCellIndex, areaID, flagMergeThreshold))
+			if (!addSpan(heightfield, x, z, spanMinCellIndex, spanMaxCellIndex, areaID, flagMergeThreshold, paintedArea))
 			{
 				return false;
 			}
@@ -477,7 +486,8 @@ bool rcRasterizeTriangle(rcContext* context,
 bool rcRasterizeTriangles(rcContext* context,
                           const float* verts, const int /*nv*/,
                           const int* tris, const unsigned char* triAreaIDs, const int numTris,
-                          rcHeightfield& heightfield, const int flagMergeThreshold)
+                          rcHeightfield& heightfield, const int flagMergeThreshold,
+                          const unsigned char* paintedAreas)
 {
 	rcAssert(context != NULL);
 
@@ -494,7 +504,8 @@ bool rcRasterizeTriangles(rcContext* context,
 
 		if (triAreaIDs[triIndex] == RC_ILLUSIONARY_AREA) { continue; }
 
-		if (!rasterizeTri(v0, v1, v2, triAreaIDs[triIndex], heightfield, heightfield.bmin, heightfield.bmax, heightfield.cs, inverseCellSize, inverseCellHeight, flagMergeThreshold))
+		const unsigned char paintedArea = paintedAreas ? paintedAreas[triIndex] : 0;
+		if (!rasterizeTri(v0, v1, v2, triAreaIDs[triIndex], heightfield, heightfield.bmin, heightfield.bmax, heightfield.cs, inverseCellSize, inverseCellHeight, flagMergeThreshold, paintedArea))
 		{
 			context->log(RC_LOG_ERROR, "rcRasterizeTriangles: Out of memory.");
 			return false;

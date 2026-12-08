@@ -463,7 +463,7 @@ std::string addEntry(NavigationProfile& p, Tab tab) {
         break;
     }
     case Tab::Areas: {
-        auto id = nextId(p.areas, 1, builtInNavigation().areas);
+        const auto id = nextId(p.areas, 1, builtInNavigation().areas);
         if (id > 60) return "All area IDs are in use.";
         p.areas.push_back({id, "New area", newTechnicalName(p.areas, "NAV_AREA_"), walk->flags, {180, 180, 180}});
         break;

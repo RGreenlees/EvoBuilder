@@ -4,6 +4,13 @@
 #include <raylib.h>
 
 namespace evo {
+struct NavigationProfile;
+
+struct BuildSurfaceHit {
+    Vec3 point;
+    std::size_t triangle;
+};
+
 Vector3 renderPoint(const Vec3& point);
 RayCollision hitFrontFace(Ray ray, Vector3 a, Vector3 b, Vector3 c);
 
@@ -15,7 +22,9 @@ public:
     Scene& operator=(const Scene&) = delete;
     void upload(const Map& map);
     void draw(bool baked, float bakedBrightness, const Camera3D& camera);
+    void drawMarkedSurfaces(const BuildGeometry& geometry, const NavigationProfile& profile);
     int pick(Ray ray) const;
+    std::optional<BuildSurfaceHit> pickBuildTriangle(Ray ray, const BuildGeometry& geometry) const;
     std::optional<Vec3> pickBuildSurface(Ray ray, const BuildGeometry& geometry) const;
     const std::vector<MapEntity>& mapEntities() const { return entities; }
     const MapEntity& entity(int id) const { return entities[id]; }
@@ -29,9 +38,13 @@ private:
     struct LiquidBatch { Batch surface; std::optional<float> opacity; float rippleSpeed; };
     struct TranslucentBatch { const Batch* surface; float opacity, rippleSpeed, depth; bool twoSided; };
     float entityOpacity(int id) const;
+    bool includesBuildEntity(int id) const;
     Material material{};
     Material hullMaterial{};
+    Material markingMaterial{};
     Mesh hullMesh{};
+    Mesh markingMesh{};
+    const BuildTriangle* markingSource = nullptr;
     std::vector<Texture2D> textures, lightmaps;
     std::vector<Batch> batches;
     std::vector<LiquidBatch> liquids;

@@ -9,7 +9,7 @@
 namespace evo {
 std::optional<Vec3> pickNavmeshSurface(Ray ray, const dtNavMesh* mesh);
 
-enum class NavTool { None, Test, Links, Volumes, Hints };
+enum class NavTool { None, View, Paint, Test, Links, Volumes, Hints };
 
 class NavTools {
 public:

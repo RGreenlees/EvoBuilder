@@ -124,23 +124,30 @@ constexpr int tileSize = 48;
 
 struct Geometry {
     std::vector<float> vertices;
+    std::vector<unsigned char> markedAreas;
+    bool hasPaint = false;
     rcChunkyTriMesh chunks;
     Vec3 mins{}, maxs{};
-    int tilesX, tilesY;
+    int tilesX = 1, tilesY = 1;
 
     explicit Geometry(const std::vector<NavTriangle>& triangles) {
-        require(!triangles.empty(), "No navigation triangles selected.");
+        // Regenerating with every surface excluded must clear the old mesh.
+        if (triangles.empty()) return;
         require(triangles.size() <= std::numeric_limits<int>::max() / 9, "Too many navigation triangles.");
         vertices.reserve(triangles.size() * 9);
+        markedAreas.reserve(triangles.size());
         std::vector<int> surfaces;
         surfaces.reserve(triangles.size());
         for (const auto& tri : triangles) {
             require(tri.surface >= 0 && tri.surface < 64, "Invalid triangle surface.");
+            require(tri.markedArea >= 0 && tri.markedArea < RC_AUTOMATIC_AREA, "Invalid painted triangle area.");
             for (const auto& p : tri.vertices) {
                 require(validPoint(p), "Invalid BSP navigation vertex.");
                 vertices.insert(vertices.end(), p.begin(), p.end());
             }
             surfaces.push_back(tri.surface);
+            markedAreas.push_back(static_cast<unsigned char>(tri.markedArea));
+            hasPaint |= tri.markedArea != 0;
         }
         std::vector<int> indices(triangles.size() * 3);
         std::iota(indices.begin(), indices.end(), 0);
@@ -155,8 +162,23 @@ struct Geometry {
     }
 };
 
+void applySurfacePaint(const rcHeightfield& solid, rcCompactHeightfield& compact) {
+    // Recast packs non-null source spans in column order. Compact span indices
+    // survive erosion, so a painted span can relabel survivors without restoring culled spans.
+    for (int column = 0; column < solid.width * solid.height; ++column) {
+        int index = compact.cells[column].index;
+        for (const rcSpan* span = solid.spans[column]; span; span = span->next) {
+            if (span->area == RC_NULL_AREA) continue;
+            if (span->paintedArea && compact.areas[index] != RC_NULL_AREA)
+                compact.areas[index] = span->paintedArea;
+            ++index;
+        }
+    }
+}
+
 void rasterize(RuntimeMesh& runtime, const Geometry& geom, const rcConfig& cfg, const NavEdits& edits,
-               int tx, int ty, std::vector<int>& chunkIds, std::vector<unsigned char>& areas) {
+               int tx, int ty, std::vector<int>& chunkIds, std::vector<unsigned char>& areas,
+               std::vector<unsigned char>& paint) {
     rcContext context(false);
     Vec3 lo = geom.mins, hi = geom.maxs;
     for (int axis : {0, 2}) {
@@ -171,14 +193,23 @@ void rasterize(RuntimeMesh& runtime, const Geometry& geom, const rcConfig& cfg, 
     std::unique_ptr<rcHeightfield, decltype(&rcFreeHeightField)> solid(rcAllocHeightfield(), rcFreeHeightField);
     require(solid && rcCreateHeightfield(&context, *solid, cfg.width, cfg.height, lo.data(), hi.data(),
                                          cellSize, cellHeight), "Could not allocate raster heightfield.");
+    bool tileHasPaint = false;
     for (int i = 0; i < count; ++i) {
         const auto& node = geom.chunks.nodes[chunkIds[i]];
         const int* indices = geom.chunks.tris + node.i * 3;
         const int vertexCount = static_cast<int>(geom.vertices.size() / 3);
         rcMarkWalkableTriangles(&context, cfg.walkableSlopeAngle, geom.vertices.data(), vertexCount,
                                 indices, node.n, areas.data(), geom.chunks.surfTypes + node.i);
+        if (geom.hasPaint) {
+            for (int j = 0; j < node.n; ++j) {
+                // Each source triangle has three consecutive vertices, even after chunk sorting.
+                paint[j] = geom.markedAreas[indices[j * 3] / 3];
+                tileHasPaint |= paint[j] != 0;
+            }
+        }
         require(rcRasterizeTriangles(&context, geom.vertices.data(), vertexCount, indices, areas.data(), node.n,
-                                     *solid, cfg.walkableClimb), "Could not rasterize BSP triangles.");
+                                     *solid, cfg.walkableClimb, geom.hasPaint ? paint.data() : nullptr),
+                "Could not rasterize BSP triangles.");
     }
     rcFilterLowHangingWalkableObstacles(&context, cfg.walkableClimb, *solid);
     rcFilterWalkableLowHeightSpans(&context, cfg.walkableHeight, cfg.crouchHeight, *solid);
@@ -188,7 +219,7 @@ void rasterize(RuntimeMesh& runtime, const Geometry& geom, const rcConfig& cfg, 
     const int clearance = std::min(13, cfg.crouchHeight);
     require(compact && rcBuildCompactHeightfield(&context, clearance, cfg.walkableClimb, *solid, *compact),
             "Could not build compact heightfield.");
-    solid.reset();
+    if (!tileHasPaint) solid.reset();
     require(rcErodeWalkableArea(&context, cfg.walkableRadius, *compact), "Could not erode navigation clearance.");
     for (const auto& volume : edits.volumes) {
         float points[12 * 3];
@@ -196,6 +227,8 @@ void rasterize(RuntimeMesh& runtime, const Geometry& geom, const rcConfig& cfg, 
         rcMarkConvexPolyArea(&context, points, static_cast<int>(volume.vertices.size()), volume.hmin, volume.hmax,
                              static_cast<unsigned char>(volume.area), *compact);
     }
+    if (tileHasPaint) applySurfacePaint(*solid, *compact);
+    solid.reset();
     std::unique_ptr<rcHeightfieldLayerSet, decltype(&rcFreeHeightfieldLayerSet)> layers(
         rcAllocHeightfieldLayerSet(), rcFreeHeightfieldLayerSet);
     require(layers && rcBuildHeightfieldLayers(&context, *compact, cfg.borderSize, cfg.crouchHeight, *layers),
@@ -251,8 +284,9 @@ void buildMesh(RuntimeMesh& runtime, const Geometry& geom, const MeshType& hull,
     runtime.init(np, cp);
     std::vector<int> chunks(geom.chunks.nnodes);
     std::vector<unsigned char> areas(geom.chunks.maxTrisPerChunk);
+    std::vector<unsigned char> paint(geom.hasPaint ? geom.chunks.maxTrisPerChunk : 0);
     for (int y = 0; y < geom.tilesY; ++y)
-        for (int x = 0; x < geom.tilesX; ++x) rasterize(runtime, geom, cfg, edits, x, y, chunks, areas);
+        for (int x = 0; x < geom.tilesX; ++x) rasterize(runtime, geom, cfg, edits, x, y, chunks, areas, paint);
     for (int y = 0; y < geom.tilesY; ++y)
         for (int x = 0; x < geom.tilesX; ++x)
             check(runtime.cache->buildNavMeshTilesAt(x, y, runtime.mesh.get()), "Could not build navigation tile");

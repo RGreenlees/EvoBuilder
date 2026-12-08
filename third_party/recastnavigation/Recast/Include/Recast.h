@@ -297,6 +297,7 @@ struct rcSpan
 	unsigned int smin : RC_SPAN_HEIGHT_BITS; ///< The lower limit of the span. [Limit: < #smax]
 	unsigned int smax : RC_SPAN_HEIGHT_BITS; ///< The upper limit of the span. [Limit: <= #RC_SPAN_MAX_HEIGHT]
 	unsigned int area : 6;                   ///< The area id assigned to the span.
+	unsigned char paintedArea;              ///< EvoBuilder: area to apply after walkability filtering, or zero.
 	rcSpan* next;                            ///< The next span higher up in column.
 };
 
@@ -958,11 +959,13 @@ bool rcRasterizeTriangle(rcContext* context,
 /// @param[in,out]	heightfield			An initialized heightfield.
 /// @param[in]		flagMergeThreshold	The distance where the walkable flag is favored over the non-walkable flag. 
 ///										[Limit: >= 0] [Units: vx]
+/// @param[in]		paintedAreas		EvoBuilder: optional deferred area ids, zero for unmarked triangles. [Size: @p numTris]
 /// @returns True if the operation completed successfully.
 bool rcRasterizeTriangles(rcContext* context,
                           const float* verts, int numVerts,
                           const int* tris, const unsigned char* triAreaIDs, int numTris,
-                          rcHeightfield& heightfield, int flagMergeThreshold = 1);
+                          rcHeightfield& heightfield, int flagMergeThreshold = 1,
+                          const unsigned char* paintedAreas = 0);
 
 /// Rasterizes an indexed triangle mesh into the specified heightfield.
 ///

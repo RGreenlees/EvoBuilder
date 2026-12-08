@@ -139,40 +139,6 @@ YAML::Node readProfileYaml(const fs::path& file) {
     return yaml;
 }
 
-std::map<std::string, MapBuildChoices> decodeBuildChoices(const YAML::Node& yaml) {
-    std::map<std::string, MapBuildChoices> choices;
-    if (!yaml || !yaml.IsMap()) return choices;
-    for (const auto& entry : yaml) {
-        if (!entry.first.IsScalar() || !entry.second.IsMap()) continue;
-        const auto entities = entry.second["entities"];
-        const auto fingerprint = entry.second["fingerprint"].as<std::uint64_t>(0);
-        if (!entities || !entities.IsMap()) continue;
-        auto& map = choices[entry.first.Scalar()];
-        map.fingerprint = fingerprint;
-        for (const auto& entity : entities) {
-            const int id = entity.first.as<int>(-1);
-            if (id < 0) continue;
-            try {
-                map.entities[id] = entity.second.as<bool>();
-            } catch (const YAML::BadConversion&) {
-                // Ignore an unreadable preference without dropping the profile.
-            }
-        }
-    }
-    return choices;
-}
-
-YAML::Node encodeBuildChoices(const std::map<std::string, MapBuildChoices>& choices) {
-    YAML::Node yaml(YAML::NodeType::Map);
-    for (const auto& [bsp, map] : choices) {
-        auto entry = yaml[bsp];
-        entry["fingerprint"] = map.fingerprint;
-        entry["entities"] = YAML::Node(YAML::NodeType::Map);
-        for (const auto& [id, included] : map.entities) entry["entities"][id] = included;
-    }
-    return yaml;
-}
-
 YAML::Node encodeColor(ProfileColor color) {
     YAML::Node rgb;
     rgb.SetStyle(YAML::EmitterStyle::Flow);
@@ -411,12 +377,6 @@ std::string profileProblem(const Profile& profile) {
     return navigationProblem(profile.navigation);
 }
 
-const std::map<int, bool>& Profile::choicesFor(const std::string& bsp, std::uint64_t fingerprint) const {
-    static const std::map<int, bool> empty;
-    const auto it = buildChoices.find(bsp);
-    return it != buildChoices.end() && it->second.fingerprint == fingerprint ? it->second.entities : empty;
-}
-
 std::vector<Profile> loadProfiles(const fs::path& directory) {
     std::vector<Profile> profiles;
     std::error_code ec;
@@ -436,7 +396,6 @@ std::vector<Profile> loadProfiles(const fs::path& directory) {
                             fs::u8path(yaml["mod_directory"].as<std::string>()), file,
                             std::clamp(yaml["brightness"].as<int>(defaultBrightness), 0, 100)};
             if (yaml["navigation"]) profile.navigation = decodeNavigation(yaml["navigation"]);
-            profile.buildChoices = decodeBuildChoices(yaml["build_choices"]);
             if (!profileProblem(profile).empty()) continue;
             profile.modDirectory = normalizedDirectory(profile.modDirectory);
             profiles.push_back(std::move(profile));
@@ -474,18 +433,17 @@ void saveProfile(const fs::path& directory, Profile& profile) {
     if (fs::exists(status) && (!sameFile || !fs::is_regular_file(status)))
         throw std::runtime_error("That profile filename is already in use. Choose another name.");
 
-    auto choices = profile.buildChoices;
-    if (!profile.file.empty()) {
-        const auto previous = readProfileYaml(profile.file);
-        const auto previousMod = normalizedDirectory(fs::u8path(previous["mod_directory"].as<std::string>()));
-        choices = previousMod == modDirectory ? decodeBuildChoices(previous["build_choices"]) : decltype(choices){};
-    }
     YAML::Emitter yaml;
     yaml << YAML::BeginMap << YAML::Key << "name" << YAML::Value << YAML::DoubleQuoted << profile.name
          << YAML::Key << "mod_directory" << YAML::Value << YAML::DoubleQuoted << modDirectory.u8string()
          << YAML::Key << "brightness" << YAML::Value << profile.brightness
          << YAML::Key << "navigation" << YAML::Value << encodeNavigation(profile.navigation);
-    if (!choices.empty()) yaml << YAML::Key << "build_choices" << YAML::Value << encodeBuildChoices(choices);
+    if (!profile.file.empty()) {
+        // Retain older preferences for recovery if the profile is opened in a previous EvoBuilder version.
+        const auto previous = readProfileYaml(profile.file);
+        const auto legacy = previous["build_choices"];
+        if (legacy) yaml << YAML::Key << "build_choices" << YAML::Value << legacy;
+    }
     yaml << YAML::EndMap;
     writeProfileYaml(staging, yaml, destination);
     if (!sameFile && !profile.file.empty()) {
@@ -497,7 +455,6 @@ void saveProfile(const fs::path& directory, Profile& profile) {
     }
     profile.file = destination;
     profile.modDirectory = modDirectory;
-    profile.buildChoices = std::move(choices);
 }
 
 void saveProfileBrightness(const Profile& profile) {
@@ -509,19 +466,4 @@ void saveProfileBrightness(const Profile& profile) {
     writeProfileYaml(staging, output, profile.file);
 }
 
-void saveProfileBuildChoice(Profile& profile, const std::string& bsp, std::uint64_t fingerprint, int entity, bool included) {
-    ProfileSave staging(profile.file.parent_path());
-    auto yaml = readProfileYaml(profile.file);
-    const auto mod = normalizedDirectory(fs::u8path(yaml["mod_directory"].as<std::string>()));
-    if (mod != profile.modDirectory) throw std::runtime_error("The profile's mod directory changed.");
-    auto choices = decodeBuildChoices(yaml["build_choices"]);
-    auto& map = choices[bsp];
-    if (map.fingerprint != fingerprint) map = {fingerprint, {}};
-    map.entities[entity] = included;
-    yaml["build_choices"] = encodeBuildChoices(choices);
-    YAML::Emitter output;
-    output << yaml;
-    writeProfileYaml(staging, output, profile.file);
-    profile.buildChoices = std::move(choices);
-}
 }

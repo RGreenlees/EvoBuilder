@@ -361,7 +361,7 @@ struct Controls {
 }
 
 void NavTools::panel(Rectangle bounds, Font font, Navigation& nav, const NavigationProfile& p, int& index) {
-    if (tool == NavTool::None || !validMesh(p,index) || bounds.height <= 0 || bounds.width < 20) return;
+    if (tool == NavTool::None || tool == NavTool::View || !validMesh(p,index) || bounds.height <= 0 || bounds.width < 20) return;
     sync(nav,p,index);
     const float range = std::max(0.f,contentHeight-bounds.height);
     if (CheckCollisionPointRec(GetMousePosition(),bounds))
@@ -683,13 +683,13 @@ void NavTools::draw3D(Navigation& nav, const NavigationProfile& p, int index, bo
     } else if (tool==NavTool::Hints) {
         for (const auto& hint : edits.hints)
             DrawCylinder(world(hint.position),16.f/64,16.f/64,32.f/64,16,{255,192,0,192});
-    } else if (tool==NavTool::Links) {
+    } else if (tool==NavTool::Links || tool==NavTool::View) {
         for (const auto& link : nav.links(index)) {
             ring(link.start,.5f,link.radius,{0,0,0,192});
             ring(link.end,.5f,link.radius,{0,0,0,192});
             arc(link.start,link.end,flagColor(p,link.flags),link.bidirectional,true);
         }
-        if (linkStart) {
+        if (tool==NavTool::Links && linkStart) {
             const auto& pos=*linkStart;
             for (int axis=0;axis<3;++axis) {
                 auto a=pos,b=pos;

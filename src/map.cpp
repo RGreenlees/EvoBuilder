@@ -1,4 +1,5 @@
 #include "map.hpp"
+#include "profiles.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1027,12 +1028,26 @@ void BuildGeometry::setIncluded(int entity, bool included) {
             surfaceTypes[tri.surfaceIndex] = included ? tri.defaultSurface : 62;
 }
 
-std::vector<NavTriangle> BuildGeometry::selected(const std::vector<MapEntity>& entities) const {
+std::vector<NavTriangle> BuildGeometry::selected(const std::vector<MapEntity>& entities,
+                                                const NavigationProfile* profile) const {
+    std::array<int, unwalkableAreaId + 1> marks{};
+    if (profile) {
+        for (const auto& area : profile->areas) {
+            if (area.id > 0 && area.id <= unwalkableAreaId)
+                marks[area.id] = (area.flags & disabledMovementFlag) ? unwalkableAreaId : area.id;
+        }
+    } else {
+        std::iota(marks.begin(), marks.end(), 0);
+    }
+    marks[unwalkableAreaId] = unwalkableAreaId;
+
     std::vector<NavTriangle> input;
     input.reserve(triangles.size());
     for (const auto& tri : triangles) {
-        if (tri.entity != noEntity && !entities[tri.entity].included) continue;
-        input.push_back({tri.vertices, tri.surfaceIndex >= 0 ? surfaceTypes[tri.surfaceIndex] : tri.defaultSurface});
+        const int mark = tri.markedArea >= 0 && tri.markedArea <= unwalkableAreaId ? marks[tri.markedArea] : 0;
+        if (mark == unwalkableAreaId || (tri.entity != noEntity && !entities[tri.entity].included)) continue;
+        input.push_back({tri.vertices, tri.surfaceIndex >= 0 ? surfaceTypes[tri.surfaceIndex] : tri.defaultSurface,
+                         mark});
     }
     return input;
 }
