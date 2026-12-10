@@ -27,6 +27,7 @@ struct RuntimeMesh final : dtTileCacheMeshProcess {
     void init(const dtNavMeshParams& params, const dtTileCacheParams& cacheParams);
     void process(dtNavMeshCreateParams* params, unsigned char* areas, unsigned int* flags) override;
     void insertTile(unsigned char* data, int size, bool buildNow);
+    std::optional<Vec3> projectLinkEndpoint(const Vec3& point, float radius) const;
     void addLink(const NavLink& link);
     bool removeLink(const Vec3& hit);
     void update();

@@ -74,6 +74,20 @@ void RuntimeMesh::update() {
     bool ready = false;
     while (!ready) check(cache->update(0, mesh.get(), &ready), "Could not update navigation links");
 }
+std::optional<Vec3> RuntimeMesh::projectLinkEndpoint(const Vec3& point, float radius) const {
+    if (!validPoint(point) || !(radius > 0) || radius > 4096) return {};
+    // Match NS tile ownership and attachment, including at tile seams and stacked floors.
+    const float horizontal = std::min(radius, 10.0f);
+    const Vec3 ownershipExtents{horizontal, 18.0f, horizontal};
+    const Vec3 attachmentExtents{horizontal, cache->getParams()->walkableClimb, horizontal};
+    const dtMeshTile* tile = nullptr;
+    Vec3 snapped{};
+    if (!mesh->findNearestPolyInTiles(point.data(), ownershipExtents.data(), snapped.data(), &tile) ||
+        !mesh->findNearestPolyInTile(tile, point.data(), attachmentExtents.data(), snapped.data())) return {};
+    const float dx = point[0] - snapped[0], dz = point[2] - snapped[2];
+    if (dx*dx + dz*dz > horizontal*horizontal) return {};
+    return snapped;
+}
 void RuntimeMesh::addLink(const NavLink& link) {
     require(validPoint(link.start) && validPoint(link.end) && link.radius > 0 && link.radius <= 4096 &&
             link.area < 64, "Invalid off-mesh connection.");
@@ -92,7 +106,8 @@ void RuntimeMesh::addLink(const NavLink& link) {
         return count != 0;
     };
     dtOffMeshConnectionRef ref = 0;
-    if (hasTile(link.start) && hasTile(link.end)) {
+    if (projectLinkEndpoint(link.start, link.radius) && projectLinkEndpoint(link.end, link.radius) &&
+        hasTile(link.start) && hasTile(link.end)) {
         check(cache->addOffMeshConnection(link.start.data(), link.end.data(), link.radius, link.area,
                                           link.flags, link.bidirectional, &ref), "Could not add off-mesh connection");
         update();
@@ -311,7 +326,14 @@ std::vector<NavLink> Navigation::links(int i) const {
 }
 void Navigation::addLink(int i, const NavLink& link) {
     require(mesh(i), "Build or load this navigation mesh first.");
-    state->meshes[i]->addLink(link);
+    auto& runtime = *state->meshes[i];
+    const auto start = runtime.projectLinkEndpoint(link.start, link.radius);
+    const auto end = runtime.projectLinkEndpoint(link.end, link.radius);
+    require(start.has_value() && end.has_value(), "Both connection endpoints must be on the navigation mesh.");
+    auto snapped = link;
+    snapped.start = *start;
+    snapped.end = *end;
+    runtime.addLink(snapped);
 }
 bool Navigation::removeLink(int i, const Vec3& hit) { return mesh(i) && state->meshes[i]->removeLink(hit); }
 void Navigation::build(const std::vector<NavTriangle>& triangles, const NavigationProfile& profile) {

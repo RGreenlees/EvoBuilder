@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <type_traits>
 
 namespace evo {
@@ -254,6 +255,21 @@ void Navigation::save(const std::filesystem::path& path, const std::vector<int>&
                       const NavBuildSettings* settings) const {
     using namespace navdetail;
     require(meshCount() > 0, "Build or load a navigation mesh before saving.");
+    for (int i = 0; i < meshCount(); ++i) {
+        const auto& runtime = *state->meshes[i];
+        for (std::size_t j = 0; j < runtime.connections.size(); ++j) {
+            const auto& link = runtime.connections[j].link;
+            const bool startOnMesh = runtime.projectLinkEndpoint(link.start, 10.0f).has_value();
+            const bool endOnMesh = runtime.projectLinkEndpoint(link.end, 10.0f).has_value();
+            if (!startOnMesh || !endOnMesh) {
+                const auto& point = startOnMesh ? link.end : link.start;
+                throw std::runtime_error("Mesh " + std::to_string(i + 1) + ", connection " +
+                    std::to_string(j + 1) + (startOnMesh ? " ends" : " starts") + " off the navigation mesh at (" +
+                    std::to_string(point[0]) + ", " + std::to_string(-point[2]) + ", " +
+                    std::to_string(point[1]) + "). Recreate the link on the mesh before saving.");
+            }
+        }
+    }
     Writer out(path);
     ExportHeader header{};
     header.magic = state->magic; header.version = state->version;

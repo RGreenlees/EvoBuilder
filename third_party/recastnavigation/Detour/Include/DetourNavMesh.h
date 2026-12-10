@@ -451,6 +451,12 @@ public:
 	/// @return The tile for the specified reference, or null if the 
 	///		reference is invalid.
 	const dtMeshTile* getTileByRef(dtTileRef ref) const;
+
+	/// Finds the polygon nearest to the specified point across all overlapping tiles.
+	dtPolyRef findNearestPolyInTiles(const float* center, const float* halfExtents,
+		float* nearestPt, const dtMeshTile** nearestTile) const;
+	dtPolyRef findNearestPolyInTile(const dtMeshTile* tile, const float* center,
+		const float* halfExtents, float* nearestPt) const;
 	
 	/// The maximum number of tiles supported by the navigation mesh.
 	/// @return The maximum number of tiles supported by the navigation mesh.
@@ -684,8 +690,6 @@ private:
 	int queryPolygonsInTile(const dtMeshTile* tile, const float* qmin, const float* qmax,
 							dtPolyRef* polys, const int maxPolys) const;
 	/// Find nearest polygon within a tile.
-	dtPolyRef findNearestPolyInTile(const dtMeshTile* tile, const float* center,
-									const float* halfExtents, float* nearestPt) const;
 	/// Returns whether position is over the poly and the height at the position if so.
 	bool getPolyHeight(const dtMeshTile* tile, const dtPoly* poly, const float* pos, float* height) const;
 	/// Returns closest point on polygon.
